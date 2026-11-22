@@ -1,32 +1,98 @@
 # Agent Browser MCP
 
-Agent Browser MCP 为支持第三方 MCP 工具的客户端提供本地浏览器自动化、CDP 调试和跨浏览器测试。服务通过标准 `stdio` 传输使用四个工具，支持 Windows、macOS 和 Linux 上的本地运行环境。
+Agent Browser MCP 是一个面向 AI Agent 与本地开发工作流的 Model Context Protocol (MCP) 浏览器服务。它通过标准 `stdio` 传输为支持 MCP 的客户端提供后台浏览器自动化、Chrome DevTools Protocol (CDP) 调试、前端质量诊断以及跨浏览器测试能力。
+
+项目基于原生 Node.js ESM 构建，无需编译步骤，支持 Windows、macOS 和 Linux 本地运行。
+
+## 核心特性
+
+- **极简 MCP 工具面与动态发现**：仅暴露 4 个顶层 MCP 工具，通过 `agent_browser_find` 按分组、会话或关键词按需检索操作与 JSON Schema，减少上下文占用。
+- **后台无打扰自动化**：在任务独占的后台标签页中执行定位、点击、输入、拖拽、上传、下载和提取，不抢占用户焦点，不干扰现有浏览页面。
+- **声明式多步工作流**：支持条件分支（`if`）、循环（`repeat`）、跨 `iframe` 与 Shadow DOM 定位、单步后置校验（`expect`）、可逆设备预设、失败截图取证与幂等续跑（`resumeToken` + `continue`）。
+- **增量无障碍快照**：支持限定区域、仅保留可交互控件与跨 frame 快照；传入上一次的 `revision` 可返回 `unchanged` 或 `delta` 差分结果。
+- **完整的 CDP 与 DevTools 能力**：既支持面向任务标签的 DevTools 诊断（控制台、网络、性能追踪、Lighthouse、堆快照），也支持连接整实例 Chrome 发送任意 CDP 命令、查询实时协议定义与游标分页读取事件流。
+- **跨浏览器测试与前端审计**：支持 Chromium、Chrome、Edge、Firefox 和 WebKit 的声明式场景测试与可信 Playwright 脚本，内置多 URL 版本对比、多引擎像素视觉 diff、网络规则 Mock，以及 `axe-core` (WCAG)、`web-vitals` 和 React Fiber 渲染审计。
+- **隐私与安全边界**：内置密码与 OTP 输入框无障碍快照脱敏、仅保留元数据的脱敏 HAR 导出、任务级动作白名单与输出大小上限，以及面向敏感交互的结构化聊天授权机制（`AUTHORIZATION_REQUIRED`）。
+
+## 架构概览
+
+```text
+MCP Client (Claude Code / Cursor / VS Code / Codex / 其他 stdio 客户端)
+  |
+  |  MCP over stdio (4 个公开工具)
+  v
+main.mjs (Ajv 参数校验 + 按会话队列串行调度)
+  |
+  +-- chrome (默认会话，Native CDP 引擎: chrome.mjs / workflow.mjs)
+  |     +-- 托管模式：按需启动带独立临时配置目录的无头 Chromium (chrome-runtime.mjs)
+  |     +-- 附着模式：通过 AGENT_BROWSER_CDP_URL 连接已启动的本地专用 Chrome
+  |
+  +-- dev:* (DevTools 诊断路由: diagnostics.mjs)
+  |     +-- 桥接 chrome-devtools-mcp，并通过 targetFilter 严格锁定到当前任务 tabId
+  |
+  +-- cdp_* (整浏览器直连 CDP: browser-cdp.mjs)
+  |     +-- 下发浏览器级/目标级 CDP 命令、查询 /json/protocol、消费有界事件队列
+  |
+  +-- edge / isolated (隔离会话: isolated.mjs + isolated-worker.mjs)
+  |     +-- 在独立 Worker 线程运行 Playwright 无头 Edge（isolated 失败时回退 Chromium）
+  |
+  +-- agent_browser_cross_browser (跨引擎测试: playwright-tools.mjs + scenario.mjs)
+        +-- 独立子进程并行测试多引擎（Windows WebKit 使用独立不可见桌面隔离）
+```
+
+## 环境要求
+
+- **Node.js**：`>= 22.18`
+- **浏览器**：首次安装 Chromium 会下载与当前版本匹配的 Playwright Chromium；Chrome 与 Edge 使用系统已安装的浏览器；Firefox 与 WebKit 按需安装。
+- **Windows WebKit 测试（可选）**：需要 Python 3（默认使用 `PATH` 中的 `python`，可通过 `AGENT_BROWSER_PYTHON` 指定），用于在独立的不可见 Windows 桌面上启动 WebKit，避免无头 WebKit 弹出或抢占焦点。
 
 ## 安装
 
-需要 Node.js 22.18 或更高版本。首次安装 Chromium 会下载与项目版本匹配的浏览器。
-
-从源码运行：
+### 从源码运行
 
 ```sh
+git clone https://github.com/kakahuote1/Agent_Browser.git agent_browser
+cd agent_browser
 npm ci
 npm run install:browsers
 npm run doctor
 ```
 
-从本项目构建的发布包安装：
+### 从构建产物全局安装
 
 ```sh
+npm run build
 npm install -g ./dist/agent-browser-mcp-3.0.0.tgz
 agent-browser-mcp install
 agent-browser-mcp doctor
 ```
 
-Linux 如果还缺少浏览器系统依赖，可以使用 `agent-browser-mcp install --with-deps chromium`。按需额外安装 `firefox` 和 `webkit`。Chrome 和 Edge 使用系统已安装的对应浏览器。Windows 的 WebKit 测试需要 Python 3 来启动独立桌面，默认使用 PATH 中的 `python`。
+Linux 如果缺少浏览器系统依赖，可执行：
+
+```sh
+agent-browser-mcp install --with-deps chromium
+```
+
+按需安装其他测试引擎：
+
+```sh
+agent-browser-mcp install chromium firefox webkit
+```
+
+## CLI 命令
+
+```text
+agent-browser-mcp [serve]       以 stdio 模式启动本地 MCP 服务
+agent-browser-mcp install       安装与项目版本匹配的 Playwright Chromium
+agent-browser-mcp install ...   将参数与浏览器名称转发给 Playwright install
+agent-browser-mcp doctor        检查服务、专用 Chrome 与本地浏览器可用性
+agent-browser-mcp --version     输出当前版本号
+agent-browser-mcp --help        查看帮助信息
+```
 
 ## 接入 MCP 客户端
 
-把启动命令设为 `agent-browser-mcp`。从源码接入时可直接指定 Node 和入口文件，适合 PATH 里缺少全局 npm 启动器的客户端。将下面的占位路径替换成仓库在运行机器上的绝对路径。
+全局安装后，将客户端启动命令设为 `agent-browser-mcp`。从源码接入或客户端 `PATH` 中缺少全局 npm 启动器时，直接指定 `node` 与入口文件的绝对路径：
 
 ```json
 {
@@ -39,128 +105,128 @@ Linux 如果还缺少浏览器系统依赖，可以使用 `agent-browser-mcp ins
 }
 ```
 
-- Claude Code 和 Cursor 可使用这类 `mcpServers` 配置。[Claude Code 手册](https://code.claude.com/docs/en/mcp) · [Cursor 手册](https://cursor.com/docs/mcp)
-- VS Code 的 `mcp.json` 使用 `servers` 作为顶层键，可给该条目加上 `"type": "stdio"`。[VS Code 手册](https://code.visualstudio.com/docs/agent-customization/mcp-servers)
-- Codex 的 `config.toml` 使用 `[mcp_servers.agent_browser]`，填入相同的 `command` 和 `args`。
-- 其他客户端用标准 MCP `stdio` 方式配置本地命令。浏览器和产物路径都位于实际启动该命令的电脑。
+不同客户端的配置位置与结构说明：
 
-## 浏览器配置
+- **Claude Code / Cursor**：使用上述 `mcpServers` 配置。参考 [Claude Code 文档](https://code.claude.com/docs/en/mcp) 与 [Cursor 文档](https://cursor.com/docs/mcp)。
+- **VS Code**：在 `mcp.json` 中使用 `servers` 作为顶层键，可附加 `"type": "stdio"`。参考 [VS Code 文档](https://code.visualstudio.com/docs/agent-customization/mcp-servers)。
+- **Codex**：在 `config.toml` 中配置 `[mcp_servers.agent_browser]`，填入相同的 `command` 和 `args`。
+- **其他 MCP 客户端**：按标准 MCP `stdio` 方式配置本地命令。浏览器进程与产物文件均位于实际启动服务的本机环境。
 
-默认在第一次浏览器操作时启动无头 Chromium。每个 MCP 进程使用独立的临时用户目录和动态本地调试端口，正常退出时关闭浏览器并清理目录。`agent-browser-mcp doctor` 可以先检查依赖。
+## 环境变量配置
 
-| 环境变量 | 用途 |
+默认在首次执行浏览器操作时按需启动无头 Chromium。每个 MCP 进程使用独立的临时用户数据目录与动态本地调试端口，服务正常退出时自动关闭浏览器并清理临时目录。
+
+| 环境变量 | 说明 |
 | --- | --- |
-| `AGENT_BROWSER_CDP_URL` | 连接已启动的专用 Chrome，例如 `http://127.0.0.1:9223`。接受无凭据的本地回环地址。专用 Chrome 应使用独立的用户数据目录。 |
-| `AGENT_BROWSER_EXECUTABLE` | 管理模式下使用指定 Chromium 系浏览器的绝对可执行路径。 |
-| `AGENT_BROWSER_HEADLESS` | 设成 `false` 可以为管理模式明确启用带界面的浏览器。 |
-| `AGENT_BROWSER_STAGING` | 管理模式的临时目录根位置，默认位于操作系统的临时目录内。 |
-| `AGENT_BROWSER_OUTPUT` | 隔离会话的产物根目录。显式指定输出文件时使用调用参数里的绝对路径。 |
-| `PLAYWRIGHT_BROWSERS_PATH` | 自定义 Playwright 浏览器缓存，安装和使用时设置同一个值。 |
-| `AGENT_BROWSER_PYTHON` | Windows WebKit 独立桌面辅助程序使用的 Python 解释器。 |
+| `AGENT_BROWSER_CDP_URL` | 附着到已启动的本地专用 Chrome，例如 `http://127.0.0.1:9223`。仅接受无凭据、无路径的 HTTP 本地回环地址（`127.0.0.1`、`localhost`、`[::1]`）。 |
+| `AGENT_BROWSER_EXECUTABLE` | 托管模式下指定 Chromium 系浏览器可执行文件的绝对路径。 |
+| `AGENT_BROWSER_HEADLESS` | 设为 `false` 时，托管模式以有界面窗口启动浏览器；默认无头运行。 |
+| `AGENT_BROWSER_STAGING` | 托管模式临时配置目录、下载暂存目录和 Playwright 临时目录的根路径，默认位于系统临时目录内。 |
+| `AGENT_BROWSER_OUTPUT` | 隔离会话（`edge` / `isolated`）产物的根目录；调用参数显式传入绝对路径时优先使用参数路径。 |
+| `PLAYWRIGHT_BROWSERS_PATH` | 自定义 Playwright 浏览器缓存路径，安装与运行时需保持一致。 |
+| `AGENT_BROWSER_PYTHON` | Windows WebKit 独立桌面辅助程序使用的 Python 3 解释器路径或命令名，默认 `python`。 |
 
-连接外部 Chrome 时，只有显式附加到同一实例的客户端才会共享该实例的浏览器状态。CDP 可以控制连接的浏览器，跨浏览器的脚本入口以 MCP 当前用户身份运行可信本地代码。选择自己专用的浏览器配置目录，并用本地进程方式连接。[Chrome 调试配置说明](https://developer.chrome.com/blog/remote-debugging-port)
+> 提示：连接外部 Chrome 时，应使用独立的用户数据目录，避免将个人日常浏览器配置暴露给自动化任务。参考 [Chrome 远程调试说明](https://developer.chrome.com/blog/remote-debugging-port)。
 
-## 入口
+## MCP 工具与用法
 
 | MCP 工具 | 用途 |
 | --- | --- |
-| `agent_browser_find` | 按操作、分组或会话查能力。需要参数时传 `includeSchemas: true`，分页读取。 |
-| `agent_browser_action` | 在一个会话中执行一项操作。 |
-| `agent_browser_workflow` | 在同一个后台 Chrome 标签中执行多步操作，可在点击后验证结果，支持分支、重复和 iframe。 |
-| `agent_browser_cross_browser` | 用同一段可信 Playwright 脚本测试多个浏览器，每次从独立环境开始。 |
+| `agent_browser_find` | 按 `query`、`operation`、`variant`、`session`、`group` 查询支持的操作；支持 `includeSchemas`、`includeRestrictions`、`examples`、分页（`offset`/`limit`）及 `format: "structured"`。 |
+| `agent_browser_action` | 在指定会话中执行单步操作（默认 `session: "chrome"`）。 |
+| `agent_browser_workflow` | 在单个 Chrome 任务标签页中执行多步工作流，支持分支、循环、iframe、设备预设、诊断和失败恢复。 |
+| `agent_browser_cross_browser` | 使用声明式 `scenario` 或可信本地 Playwright 脚本测试一个或多个浏览器引擎。 |
 
-### 给后台页面点一个按钮
+### 1. 基础页面交互（`agent_browser_action`）
 
-向 `agent_browser_action` 传入以下参数。
-
-```json
-{"operation":"tabs","arguments":{"action":"open","url":"https://example.org"}}
-```
-
-返回的 `tabId` 同时适用于页面交互、网络检查和 DevTools。先读取 `snapshot`，再使用该页实际存在的定位器。例如，测试页上有名为“保存”的按钮时，可以这样点击。
-
-```json
-{"operation":"click","tabId":"<上一步返回的 ID>","arguments":{"locator":{"role":"button","name":"保存"}}}
-```
-
-任务完成后，调用 `tabs`，传入同一个 `tabId` 和 `arguments: {"action":"close"}`。要在页面上临时关闭 JavaScript，可查询 `cdp` 的参数，在该标签内使用 `Emulation.setScriptExecutionDisabled`，验证后恢复。
-
-### 调试整个专用 Chrome
-
-`agent_browser_action` 的 `operation: "cdp", variant: "browser"` 连接当前 MCP 的专用 Chrome。可发送当前 Chrome 支持的任意 CDP 方法，包括浏览器级命令和已有标签的调试命令。
-
-```json
-{"operation":"cdp","variant":"browser","arguments":{"method":"Browser.getVersion"}}
-```
-
-- 用 `Target.getTargets` 查找目标。用 `Target.attachToTarget` 传入 `targetId` 和 `flatten: true`。将返回的 `sessionId` 传给后续标签级 CDP 命令。
-- 用 `variant: "events"` 读取当前调试连接收到的事件。可按 `sessionId`、事件全名或 `Network.` 等域前缀筛选。把返回的 `nextCursor` 作为下一次的 `after`。缓冲上限为 1024 条或 4 MiB，若游标落后于已清理的事件，返回 `dropped: true`。
-- 用 `variant: "disconnect"` 断开调试连接并清空事件，不会关闭浏览器。旧的 CDP `sessionId` 随连接失效。
-- 日常页面自动化仍通过任务的 `tabId`，临时修改的调试设置在任务结束时恢复。真实登录 Cookie、令牌和凭据留在浏览器内。
-
-### 查找限制和申请授权
-
-- `agent_browser_find` 传 `includeRestrictions: true` 会返回限制目录，包括文件选择器、新窗口、测试范围、Service Worker 和 Network 脱敏。
-- `agent_browser_action` 使用 `operation: "cdp", variant: "protocol"` 从当前 Chrome 读取方法与参数，可通过 `query` 搜索方法名。普通标签入口和整实例入口都直接发送 CDP 命令，由 Chrome 判断命令是否适用于目标。CDP 调用无需逐条授权。
-- 遇到权限限制时，工具返回 `AUTHORIZATION_REQUIRED` 及原因和后续操作。助手在普通聊天里说明具体操作并征求同意。用户明确同意后，助手按原目标继续。拒绝或取消时结束该操作。工作流阻塞信息还会记录原步骤的执行阶段。
-- 当隔离场景使用 `scenario.serviceWorkers: "allow"` 时，助手取得聊天授权后可为同一场景的一次调用传入 `serviceWorkersApproved: true`。这种场景需要单独运行，因为请求拦截依赖 Service Worker 保持停用。
-
-## 快照、自检、截图差异和网络记录
-
-下面的操作从 `agent_browser_action` 调用。除 `doctor` 外，传入专用 Chrome 的任务 `tabId`。
-
-| 操作 | 参数与结果 |
-| --- | --- |
-| `snapshot` | `arguments: {"selector":"main","interactive":true}` 只查看唯一匹配区域内的可交互控件。后续沿用该参数并传入 `since`（上一次返回的 `revision`）。`kind=delta` 时，在上一版 `nodes` 的 `change.index` 处删除 `deleteCount` 个节点并插入 `change.nodes`。`unchanged` 表示沿用上一版。`full` 表示用返回的 `nodes` 更新基线。 |
-| `doctor` | 只传 `{"operation":"doctor"}`。返回当前 MCP 和 Node 版本、专用 Chrome 端口状态，以及各 Playwright 浏览器的可执行文件检查结果。检查浏览器文件时无需启动浏览器。 |
-| `screenshot`，`variant=diff` | 先保存普通背景截图，随后传绝对路径 `baselinePath` 和 `outputPath`。两张图需有相同尺寸。`tolerance` 默认 8（每通道 0–255）。输出 PNG 用红色标出差异，并返回变化像素的比例和范围。也可在工作流中使用 `action=screenshot_diff`。 |
-| `network`，`variant=start / stop / log / export` | 导航前调用 `start`，完成操作后调用 `stop`。通过 `log` 读取已完成的请求，可按 `hostname`、`resourceType`、`status` 或 `statusClass` 筛选。用相同筛选参数和绝对 `outputPath` 调用 `export`，写入新的 HAR 1.2 文件。 |
-
-快照引用适用于当前标签和文档。HAR 仅保留请求来源、方法、状态、耗时等元数据。每次录制用独立的资源编号区分路径，路径、查询参数、请求头、Cookie、请求体和响应正文都不写入文件。每个标签保留最近 500 条完整记录，`dropped` 报告丢弃的记录数。结束记录后再次调用 `start` 开始一份新记录。
-
-## 任务能力
-
-| 能力 | 从哪个入口使用 |
-| --- | --- |
-| 条件等待 | `wait`、工作流 `assert` 和动作的 `expect` 可等待 URL、DOM 就绪、元素状态或 HTTP 回应。用 `expect.response` 时，先注册监听，再执行一次动作。 |
-| 跨 iframe | `snapshot(allFrames=true)` 按 framePath 列出控件；同一标签内可直接使用返回的 ref。导航、分离或重新连接后重新取快照。 |
-| 定位和输入 | `label`、`placeholder`、`testId`、`within`、CSS、角色和快照引用可用于定位。支持组合键、设定勾选状态、滚动到控件、双击和右击。专用 Chrome 的右击派发页面 contextmenu 事件，原生指针右击使用隔离场景。 |
-| 标签管理 | `tabs/open` 可指定唯一 `name`。`tabs/follow` 将链接打开为新的后台任务标签。在仍运行的同一 MCP 中，`release` 与 `recover` 以原浏览器身份和 target ID 重连。测试脚本打开的新窗口使用隔离场景的 `popup`。 |
-| 结构化提取 | `extract` 接收 `row`、命名的 `fields` 和可选的区域 `selector`，可读取表格、卡片或列表。使用 `variant=batch` 一次读取最多八个任务标签。字段值来自网页，按数据处理。 |
-| 文件和粘贴 | `upload` 支持多文件。`download/progress` 返回传输字节数。`fileCheck` 可核对大小、后缀、文件签名或 SHA-256，校验通过后交付指定文件。`clipboard/write` 与 `clipboard/paste` 默认使用标签私有文本。显式选择 `system` 才会访问 Windows 剪贴板。 |
-| 工作流与录制 | `recipe/save、read、run` 处理可编辑的本地 JSON。`record、finish` 记录本连接通过工作流执行成功的步骤，自动把输入值和文件路径替换成参数。分支用 `if`，循环用 `repeat`，单步验证用 `expect`。 |
-| 失败恢复 | 返回失败步骤、派发状态、耗时和已完成结果。工作流可传 `diagnostics:true` 记录错误类别，或传 `failureScreenshot` 保存失败现场。收到 `resumeToken` 时，可在原标签调用 `continue`，传入能证明业务操作已成功的 `guard`。只有这个条件成立才执行余下步骤。 |
-| 截图与录制 | `screenshot` 支持元素、矩形、遮罩和带引用编号的控件标注；`diff` 比较 PNG。用工作流 `if` 决定是否截图。隔离场景支持关键帧、带时间的清单和缩略图总览，原有的隔离录像入口为 `video`。 |
-| 网络模拟 | 跨浏览器 `scenario.rules` 按路径和资源类型模拟响应、延迟、失败和超时。步骤 `offline、online` 切换测试环境网络。 |
-| 环境预设 | 工作流的 `device` 可设置视口、显示比例、触摸、横屏、显示偏好、语言和时区。执行成功、失败或取消后按逆序恢复。隔离场景使用独立浏览器上下文。 |
-| 前端诊断 | `scenario.audit` 可选 `accessibility、vitals、react`，依次提供限定区域的 axe WCAG 规则结果、单次访问观测到的 Web Vitals，以及 React 提交时的组件树与渲染计数。未观测到的指标列在 `unobserved`。组件名称取决于应用构建。 |
-| 跨环境对比 | 为同一份 `scenario` 传 1–2 个 URL 和多个浏览器，报告引擎版本、断言、请求异常和差异。传入 `outputDirectory` 后还会逐 URL、逐引擎比较截图。视觉差异和断言结果分别报告。 |
-| 任务边界 | 普通标签可设 `policy.actions` 和 `policy.outputBytes`。工作流白名单使用步骤名，如 `fill`；其他操作用操作名或 `operation.variant`。隔离场景可设 `origins`、`actions`，把测试用 localStorage 夹具限定到指定源。来源限制覆盖测试上下文路由的 HTTP(S) 请求，启用时阻止 HTTP 重定向和 WebSocket，服务工作线程也保持关闭。可信本地脚本入口拥有本机权限。 |
-| 自检与回收 | `doctor` 比较运行中和安装目录的版本。`deep:true` 实际启动选定的浏览器，渲染页面并检查 PNG。`doctor/reap` 按 `idleMs` 回收此服务拥有的空闲隔离实例；任务标签通过 `tabs/close` 释放。 |
-| MCP 发现 | `find` 提供分页、会话和分组筛选。`includeSchemas` 读取参数定义，`examples` 读取调用示例，`format:"structured"` 返回 MCP 的 structuredContent。 |
-
-### 一次提交，核对两项结果
-
-传给 `agent_browser_workflow`。页面按钮在 iframe 内，结果提示在顶层页面时，可用跨 frame 快照的引用定位按钮，再用顶层 CSS 核对提示。
+打开后台任务标签页：
 
 ```json
 {
-  "tabId": "<任务标签>",
-  "steps": [{
-    "action": "click",
-    "locators": [{"ref": "<提交按钮引用>"}],
-    "expect": {
-      "response": {"path": "/orders", "method": "POST", "status": 201},
-      "locators": [{"css": ".order-status"}],
-      "contains": "已保存"
-    }
-  }]
+  "operation": "tabs",
+  "arguments": {
+    "action": "open",
+    "url": "https://example.org"
+  }
 }
 ```
 
-### 在两种浏览器上验收两个版本
+先获取页面交互控件快照，再通过返回的 `tabId` 和定位器执行操作：
 
-传给 `agent_browser_cross_browser`，将示例地址替换成应用的实际地址。每个 URL 都从独立上下文开始，报告中给出实际使用的引擎和版本。
+```json
+{
+  "operation": "snapshot",
+  "tabId": "<上一步返回的 tabId>",
+  "arguments": {
+    "selector": "main",
+    "interactive": true
+  }
+}
+```
+
+```json
+{
+  "operation": "click",
+  "tabId": "<上一步返回的 tabId>",
+  "arguments": {
+    "locator": { "role": "button", "name": "保存" }
+  }
+}
+```
+
+任务结束后关闭标签页：
+
+```json
+{
+  "operation": "tabs",
+  "tabId": "<上一步返回的 tabId>",
+  "arguments": { "action": "close" }
+}
+```
+
+### 2. 多步工作流与单步后置校验（`agent_browser_workflow`）
+
+在动作发出前先监听目标 HTTP 响应，点击后同时校验响应状态与页面提示（支持跨 iframe 的快照引用 `ref`）：
+
+```json
+{
+  "tabId": "<任务标签 tabId>",
+  "steps": [
+    {
+      "action": "click",
+      "locators": [{ "ref": "<提交按钮引用>" }],
+      "expect": {
+        "response": { "path": "/orders", "method": "POST", "status": 201 },
+        "locators": [{ "css": ".order-status" }],
+        "contains": "已保存"
+      }
+    }
+  ]
+}
+```
+
+### 3. 整实例 Chrome 的 CDP 调试
+
+通过 `agent_browser_action` 调用 `operation: "cdp"` 可直接操作专用 Chrome 的 CDP 接口：
+
+- `variant: "protocol"`：读取当前 Chrome 的 live `/json/protocol`，支持按 `query` 搜索方法名及返回参数 Schema。
+- `variant: "browser"`：发送任意浏览器级或目标级 CDP 命令（例如先调用 `Target.getTargets`、`Target.attachToTarget` with `flatten: true`，再携带返回的 `sessionId` 发送目标级命令）。
+- `variant: "events"`：通过 `after` 游标分页消费调试事件，支持按 `sessionId`、完整事件名或 `Network.` 等域前缀过滤；缓冲上限为 1024 条或 4 MiB，落后于已清理区间时返回 `dropped: true`。
+- `variant: "disconnect"`：断开浏览器级调试连接并清空事件队列，不关闭浏览器。
+
+```json
+{
+  "operation": "cdp",
+  "variant": "browser",
+  "arguments": {
+    "method": "Browser.getVersion"
+  }
+}
+```
+
+### 4. 跨浏览器与双版本验收（`agent_browser_cross_browser`）
+
+在多个浏览器上对比 1 至 2 个 URL，自动执行断言、无障碍/性能/React 审计、关键帧采集与跨版本/跨引擎视觉差异比对：
 
 ```json
 {
@@ -168,10 +234,10 @@ Linux 如果还缺少浏览器系统依赖，可以使用 `agent-browser-mcp ins
   "timeoutMs": 60000,
   "scenario": {
     "urls": ["http://localhost:3000/v1", "http://localhost:3000/v2"],
-    "checks": [{"selector": "main h1", "state": "visible"}],
+    "checks": [{ "selector": "main h1", "state": "visible" }],
     "audit": ["accessibility", "vitals"],
     "scope": "main",
-    "device": {"preset": "mobile", "colorScheme": "dark"},
+    "device": { "preset": "mobile", "colorScheme": "dark" },
     "outputDirectory": "/absolute/path/to/test-results/order-form",
     "mask": [".clock"],
     "keyframes": true
@@ -179,32 +245,110 @@ Linux 如果还缺少浏览器系统依赖，可以使用 `agent-browser-mcp ins
 }
 ```
 
-带 `origins` 的测试适合已知应用及其测试夹具。单次实验测得的 Web Vitals 和自动无障碍规则结果应结合实际用户数据与人工检查解释。浏览器会话隔离不提供操作系统级沙箱保证。
+## 能力清单
 
-## 会话
-
-| 选择 | 运行方式 |
+| 分类 | 能力说明 |
 | --- | --- |
-| 默认或 `session=chrome` | 使用管理模式的 Chromium，或通过 `AGENT_BROWSER_CDP_URL` 连接专用 Chrome。每个 MCP 连接管理自己创建的任务标签。 |
-| `session=edge` | 启动无头 Microsoft Edge。相同 `instance` 在多次调用之间保留页面，不同名字使用独立浏览器。 |
-| `session=isolated` | 首选无头 Edge。仅在启动失败时改用配套 Chromium。已发送的页面动作只执行一次。结果的 MCP 元数据含实际引擎。 |
-| 跨浏览器工具 | 支持已安装的 Chrome、Edge，以及配套 Chromium、Firefox、WebKit。每次最多并行测试两个浏览器。 |
+| **生命周期** | `tabs`（open / list / close / release / recover / follow）、`navigate`、`back`、`forward`、`reload`、`close_session`。同一 MCP 进程最多同时管理 64 个 Chrome 任务标签和 8 个隔离浏览器实例。 |
+| **页面检查与提取** | `snapshot`（支持区域限制、仅交互控件、增量 `since`、`allFrames` 跨 iframe、DevTools 变体）、`find`、`extract`（text / links / html / jsonld / 结构化行列提取 / 最多 8 标签的 `batch` 批量提取）、`environment`、`highlight`、`annotate`。 |
+| **页面交互** | `click`（支持 `auto`/`native`/`dom`、双击、右击、勾选 `check`）、`input`（fill / type / form）、`hover`、`drag`、`press`（快捷键组合）、`select`、`upload`、`drop`、`mouse_button`、`scroll`、`dialog`、`clipboard`（默认标签私有内存剪贴板，显式 `scope: "system"` 才读写 Windows 系统剪贴板）。 |
+| **条件等待与断言** | `wait`、工作流 `assert` 和动作 `expect`，支持等待 URL、文档 `readyState`、元素可见/隐藏/启用/禁用/勾选状态以及特定 HTTP 响应。 |
+| **截图与视觉对比** | `screenshot`（支持元素、自定义矩形 `clip`、敏感区域 `mask` 遮罩和带引用编号的 `annotate` 标注）、`screenshot` `variant=diff`（基于像素通道容差输出红标差异 PNG 与变化区域坐标）、`pdf`、`recording`、`video`、场景 `keyframes` 与缩略图总览（contact sheet）。 |
+| **文件下载与校验** | `download` 支持一次性隔离上下文捕获浏览器下载，或在已登录普通标签内通过会话凭据流式下载；`download/progress` 查询进度；`fileCheck` 在交付前校验文件大小、后缀、文件头签名（png/jpeg/gif/pdf/zip/utf8）和 SHA-256。 |
+| **网络与性能诊断** | `network`（start / stop / log / export 脱敏 HAR 1.2，保留最近 500 条；以及 DevTools 请求检查与轻量响应元数据）、`console`、`emulate`、`trace`、`lighthouse`、`heap_snapshot`、`cdp`。 |
+| **工作流、配方与恢复** | `recipe`（save / read / record / finish / run，录制自动将输入值与文件路径参数化为 `{{inputN}}`）；工作流支持 `diagnostics: true` 和 `failureScreenshot`；带副作用步骤失败后返回 `resumeToken`，需通过 `continue` 传入业务后置条件 `guard` 验证后再续跑，防止重复提交。 |
+| **前端审计与网络模拟** | 跨浏览器场景支持 `scenario.rules`（mock / delay / abort / timeout）、`offline`/`online` 切换、`localStorage` 夹具，以及 `accessibility`（axe WCAG 2.0–2.2 A/AA）、`vitals`（CLS/LCP/INP/FCP/TTFB）和 `react`（组件树与渲染次数）审计。 |
+| **自检与资源回收** | `doctor` 检查运行中与磁盘安装版本、专用 Chrome 端点和各 Playwright 浏览器可执行文件；`deep: true` 实际拉起浏览器验证渲染和 PNG 输出；`doctor` `variant=reap` 按 `idleMs` 回收当前服务拥有的空闲隔离实例。 |
 
-隔离会话使用 `close_session` 释放。对耗时的保留会话脚本，可在 `arguments` 里设置 `timeoutMs`，范围为 1 至 90 秒。超时或取消会关闭受影响的实例。可信脚本拥有本机用户权限。Windows 上的 WebKit 测试使用独立桌面。
+## 会话模式
+
+| 会话选择 | 运行行为 |
+| --- | --- |
+| 默认或 `session: "chrome"` | 使用托管模式无头 Chromium，或通过 `AGENT_BROWSER_CDP_URL` 附着专用 Chrome。每个 MCP 进程只管理自己创建的后台任务标签。 |
+| `session: "edge"` | 启动无头 Microsoft Edge。相同 `instance` 在多次调用之间保持页面状态，不同名称相互隔离。 |
+| `session: "isolated"` | 首选无头 Edge；仅在启动失败时自动回退至配套 Chromium。结果元数据 `_meta.engine` 标明实际使用的引擎。 |
+| `agent_browser_cross_browser` | 每次调用均从全新上下文启动，支持 `edge`、`chrome`、`chromium`、`firefox`、`webkit`，每次最多并行 2 个引擎，总预算 1–90 秒。 |
+
+隔离会话使用 `close_session` 释放；对耗时操作可在隔离脚本参数中设置 `timeoutMs`（1000–90000 ms），超时或取消会自动关闭受影响的实例。
+
+## 安全与隐私设计
+
+1. **凭据与敏感输入防护**：通过 Node.js 模块加载 Hook（`protect-snapshot.mjs`）在内存中修补 Playwright 无障碍序列化器，屏蔽 `password` 和 `one-time-code` / `current-password` / `new-password` 字段的值，避免密码进入快照输出。
+2. **网络日志脱敏**：`network/log` 与 `network/export` 仅保留来源（origin）、方法、状态码和耗时；路径通过单次捕获随机密钥生成的 HMAC 标识符表示，不记录路径明文、查询参数、请求头、Cookie 和消息正文。标准 DevTools 诊断默认开启请求头脱敏（`redactNetworkHeaders: true`）。
+3. **结构化限制与用户授权**：当触发文件选择器（`workflow.file_picker`）、新开窗口（`workflow.popup`）、原生浏览器弹窗（`workflow.prompt`）、标签策略拦截（`tab.action_policy`）、测试范围越界（`scenario.scope`）或隔离场景请求启用 Service Worker（`scenario.service_workers`）时，工具中止执行并返回 `AUTHORIZATION_REQUIRED` 及后续指引，由助手在聊天中向用户说明并确认。可通过 `agent_browser_find` 传入 `includeRestrictions: true` 查询完整限制目录。
+4. **策略边界与输出限制**：任务标签支持设置 `policy.actions`（允许执行的操作/步骤白名单）和 `policy.outputBytes`（响应大小上限，默认 256 KiB，超出返回截断摘要）；跨浏览器场景支持 `origins`（强制拦截非白名单源请求、HTTP 重定向和 WebSocket）与 `actions` 白名单。
+5. **可信代码执行边界**：`agent_browser_cross_browser` 的 `code`/`filename` 以及隔离会话的 `script` 入口以当前本地用户权限执行可信 JavaScript 代码；浏览器会话隔离不等同于操作系统级安全沙箱。
 
 ## 构建与测试
 
 ```sh
+# 安装依赖
 npm ci
+
+# 运行单元测试与契约测试
 npm test
+
+# 安装跨浏览器测试引擎并运行实时集成测试
 npm run install:browsers -- chromium firefox webkit
 npm run test:live
+
+# 构建发布包 (dist/agent-browser-mcp-3.0.0.tgz)
 npm run build
+
+# 独立临时目录安装并执行端到端 MCP 冒烟测试
 npm run test:package
 ```
 
-`npm run build` 生成 `dist/agent-browser-mcp-3.0.0.tgz`。`test:package` 将它安装到新建的临时目录，从无关工作目录启动标准 MCP 客户端，检查工具加载、管理模式、后台页面、两种 CDP 调用和退出清理。测试输出与浏览器临时配置放在被 Git 忽略的 `tmp/` 下。
+说明：
 
-实时集成覆盖截图、快照、HAR、跨引擎页面行为、会话回收和聊天授权。Chromium 是测试基线，其他已安装且可用的浏览器会加入矩阵。GitHub Actions 在 Windows、macOS 和 Linux 上执行安装、测试与构建。
+- `npm run test:package` 会将生成的 `.tgz` 包安装到全新临时目录，从独立工作目录启动标准 MCP 客户端，验证工具发现、托管模式启动、后台标签操作、标签级与整浏览器级 CDP 调用以及退出后的临时目录清理。
+- 测试输出与临时浏览器配置默认生成在被 `.gitignore` 忽略的 `tmp/` 目录下。
+- GitHub Actions 工作流（`.github/workflows/ci.yml`）在 Windows、macOS 和 Linux 上执行安装、测试与打包验证。
 
-标准输入输出用于 MCP 协议，运行错误通过标准错误输出。连接和调用示例见上文。
+## 项目结构
+
+```text
+agent_browser/
+├── bin/
+│   └── agent-browser-mcp.mjs   # CLI 入口 (serve / install / doctor)
+├── scripts/
+│   ├── build.mjs               # 打包生成 dist/agent-browser-mcp-<version>.tgz
+│   └── test-package.mjs        # 离线安装包端到端冒烟测试
+├── tests/                      # 单元、契约与实时浏览器集成测试
+├── main.mjs                    # MCP stdio 服务器主入口与请求调度
+├── catalog.mjs                 # 公开工具定义、操作路由与动态发现目录
+├── spec.mjs                    # 公共 JSON Schema 组件与场景校验规则
+├── chrome-runtime.mjs          # 托管模式 Chromium 生命周期与临时目录管理
+├── chrome-cdp.mjs              # Chrome CDP WebSocket 客户端与协议读取
+├── browser-cdp.mjs             # 整浏览器级 CDP 连接与有界事件缓冲区
+├── chrome.mjs                  # 任务标签管理、策略拦截与 Chrome 操作实现
+├── chrome-schema.mjs           # Chrome 原生操作的 Schema 定义
+├── tab-workflow.mjs            # 标签级工作流上下文、取证与恢复令牌编排
+├── workflow.mjs                # 30 步工作流引擎与隔离世界 DOM 定位/交互器
+├── snapshots.mjs               # 无障碍树读取、过滤与增量差分计算
+├── frames.mjs                  # 跨 iframe 逐层解析与坐标换算
+├── frame-index.mjs             # 全 frame 快照索引与截图标注/遮罩区域采集
+├── devices.mjs                 # 设备预设与可逆 CDP 模拟覆写栈
+├── downloads.mjs               # 隔离上下文下载捕获与会话凭据流式下载
+├── task-files.mjs              # 路径校验、文件签名/SHA-256 校验、配方与剪贴板
+├── network-log.mjs             # 脱敏网络元数据录制与 HAR 1.2 导出
+├── response-watch.mjs          # 基于 CDP 事件的 HTTP 响应条件等待
+├── capture.mjs                 # PNG 遮罩、像素编号标注与关键帧拼图
+├── screenshot-diff.mjs         # PNG 像素差异对比与差异图输出
+├── diagnostics.mjs             # chrome-devtools-mcp 单标签隔离桥接
+├── isolated.mjs                # 隔离浏览器命名实例管理与空闲回收
+├── isolated-worker.mjs         # 运行 Playwright MCP Backend 的 Worker 线程
+├── protect-snapshot.mjs        # Node 加载 Hook：屏蔽密码与 OTP 快照值
+├── browser-restrictions.mjs    # 结构化限制目录与 BrowserRestriction 错误类
+├── doctor.mjs                  # 服务与本地浏览器健康检查
+├── playwright-tools.mjs        # 跨浏览器多进程调度与跨引擎结果比对
+├── playwright-worker.mjs       # 单浏览器测试子进程执行器
+├── playwright-desktop.py       # Windows WebKit 不可见桌面隔离启动器
+├── scenario.mjs                # 声明式跨浏览器测试场景、路由模拟与版本对比
+└── frontend-audit.mjs          # axe-core / web-vitals / React Fiber 审计注入
+```
+
+## 协议与输出说明
+
+- MCP 协议通信使用标准输入输出（`stdin` / `stdout`），运行日志与清理告警输出至标准错误（`stderr`）。
+- 网页文本与提取数据默认视为不可信内容，由调用方按数据处理。
