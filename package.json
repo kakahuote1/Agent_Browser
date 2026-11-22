@@ -1,0 +1,40 @@
+{
+  "name": "agent-browser-mcp",
+  "version": "3.0.0",
+  "type": "module",
+  "description": "Background browser automation, diagnostics and cross-engine tests for local agents.",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node ./bin/agent-browser-mcp.mjs",
+    "install:browsers": "node ./bin/agent-browser-mcp.mjs install",
+    "doctor": "node ./bin/agent-browser-mcp.mjs doctor",
+    "build": "node ./scripts/build.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:live": "node --test --test-concurrency=1 tests/*.integration.mjs",
+    "test:package": "node ./scripts/test-package.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "ajv": "8.20.0",
+    "axe-core": "4.14.1",
+    "chrome-devtools-mcp": "1.8.0",
+    "playwright": "1.65.1",
+    "playwright-core": "1.65.1",
+    "web-vitals": "6.2.3",
+    "zod-to-json-schema": "3.25.2"
+  },
+  "devDependencies": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "bin": {
+    "agent-browser-mcp": "./bin/agent-browser-mcp.mjs"
+  },
+  "files": [
+    "*.mjs",
+    "bin/",
+    "playwright-desktop.py"
+  ]
+}

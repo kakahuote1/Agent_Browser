@@ -1,0 +1,44 @@
+name: Browser MCP
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - run: npm ci
+      - name: Install browsers and Linux system dependencies
+        if: runner.os == 'Linux'
+        run: npm run install:browsers -- --with-deps chromium firefox webkit
+      - name: Install browsers on Windows and macOS
+        if: runner.os != 'Linux'
+        run: npm run install:browsers -- chromium firefox webkit
+      - run: npm test
+      - run: npm run test:live
+      - run: npm run build
+      - run: npm run test:package
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: agent-browser-mcp
+          path: dist/*.tgz
+          if-no-files-found: error
