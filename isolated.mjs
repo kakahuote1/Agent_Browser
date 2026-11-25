@@ -1,3 +1,4 @@
+import { guardBrowserLaunch } from './edge-launch-policy.mjs';
 import './protect-snapshot.mjs';
 import { Worker } from 'node:worker_threads';
 import { createRequire } from 'node:module';
@@ -29,6 +30,8 @@ async function sessionDirectory(key) {
 }
 
 async function launch(key, session, roots) {
+  // Both session types try Edge first. Reject before creating a profile or entering fallback.
+  guardBrowserLaunch('edge');
   const outputDir = await sessionDirectory(key);
   const config = await tools.resolveCLIConfigForMCP(
     {

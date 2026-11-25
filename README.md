@@ -122,6 +122,7 @@ agent-browser-mcp --help        查看帮助信息
 | `AGENT_BROWSER_EXECUTABLE` | 托管模式下指定 Chromium 系浏览器可执行文件的绝对路径。 |
 | `AGENT_BROWSER_HEADLESS` | 设为 `false` 时，托管模式以有界面窗口启动浏览器；默认无头运行。 |
 | `AGENT_BROWSER_STAGING` | 托管模式临时配置目录、下载暂存目录和 Playwright 临时目录的根路径，默认位于系统临时目录内。 |
+| Windows 本机 Edge 自动测试 | 在 `Agent Browser 安装目录/.disable-edge-automation` 建立空文件，阻止此安装的 Agent Browser 自动启动 Edge。删除该文件可恢复。 |
 | `AGENT_BROWSER_OUTPUT` | 隔离会话（`edge` / `isolated`）产物的根目录；调用参数显式传入绝对路径时优先使用参数路径。 |
 | `PLAYWRIGHT_BROWSERS_PATH` | 自定义 Playwright 浏览器缓存路径，安装与运行时需保持一致。 |
 | `AGENT_BROWSER_PYTHON` | Windows WebKit 独立桌面辅助程序使用的 Python 3 解释器路径或命令名，默认 `python`。 |

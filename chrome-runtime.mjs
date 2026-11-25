@@ -1,3 +1,4 @@
+import { guardBrowserLaunch } from './edge-launch-policy.mjs';
 import './protect-snapshot.mjs';
 import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
@@ -66,6 +67,7 @@ async function profileEndpoint(profile) {
 async function startManagedBrowser() {
   const { chromium } = await import('playwright');
   const path = executable ?? chromium.executablePath();
+  if (basename(path).toLowerCase() === 'msedge.exe') guardBrowserLaunch('edge');
   try {
     await access(path, constants.X_OK);
   } catch (error) {

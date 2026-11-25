@@ -3,3 +3,4 @@ tmp/
 dist/
 *.tgz
 __pycache__/
+/.disable-edge-automation

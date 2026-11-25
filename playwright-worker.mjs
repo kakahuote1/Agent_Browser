@@ -1,3 +1,4 @@
+import { guardBrowserLaunch } from './edge-launch-policy.mjs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
@@ -62,6 +63,7 @@ async function cleanup() {
 }
 
 async function run({ browserName, runtime, stage, script }) {
+  guardBrowserLaunch(browserName);
   const target = targets[browserName];
   if (!target) throw new Error('Unsupported browser.');
   const runtimeRequire = createRequire(join(runtime, 'package.json'));

@@ -1,3 +1,4 @@
+import { guardBrowserLaunch } from './edge-launch-policy.mjs';
 import { BrowserRestriction } from './browser-restrictions.mjs';
 import { execFile, fork, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
@@ -154,6 +155,7 @@ export async function runPlaywright(args, signal) {
   ) {
     throw new Error('Choose distinct browsers from edge, chrome, chromium, firefox, and webkit.');
   }
+  for (const browser of browsers) guardBrowserLaunch(browser);
   const code = typeof args.code === 'string' && args.code.trim() ? args.code : undefined;
   const filename = typeof args.filename === 'string' && args.filename.trim() ? args.filename : undefined;
   if ([code, filename, args.scenario].filter(Boolean).length !== 1)

@@ -1,3 +1,4 @@
+import { edgeLaunchBlocked, edgeLaunchMessage } from './edge-launch-policy.mjs';
 import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -38,6 +39,7 @@ async function checkPlaywright() {
     const browsers = await Promise.all(
       supported.map(async ([browser, executable]) => {
         const installed = await available(registry.findExecutable(executable)?.executablePath());
+        if (edgeLaunchBlocked(browser)) return { browser, installed, available: false, reason: edgeLaunchMessage };
         const launcherMissing = browser === 'webkit' && !launcherAvailable;
         return {
           browser,
