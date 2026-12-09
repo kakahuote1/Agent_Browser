@@ -1,4 +1,4 @@
-import { stepsSchema } from './workflow.mjs';
+import { stepsSchema, observationSchema } from './workflow.mjs';
 import { label, device, taskPolicy, text, flag, parameters, choice, list, fields, integer } from './spec.mjs';
 const cdpMethod = { type: 'string', pattern: '^[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*$', maxLength: 200 };
 const tabId = {
@@ -10,8 +10,8 @@ const networkFilters = {
   hostname: {
     type: 'string',
     minLength: 1,
-    maxLength: 253,
-    description: 'Exact hostname, without the scheme or port.',
+    maxLength: 2048,
+    description: 'Match the hostname. A bare host, host:port, or HTTP(S) URL is accepted; any port is ignored.',
   },
   resourceType: {
     type: 'string',
@@ -54,7 +54,8 @@ export const chromeTools = [
         type: 'boolean',
         description: 'Use a disposable context and enable verified downloads. Defaults to false.',
       },
-      background: { type: 'boolean', const: true, description: 'Owned tabs always open in the background.' },
+      background: { type: 'boolean', description: 'Accepted for compatibility. Owned tabs always open in the background.' },
+      observe: observationSchema,
     },
     ['url'],
   ),
@@ -128,11 +129,11 @@ export const chromeTools = [
     'Check MCP version, the dedicated Chrome endpoint and local Playwright executables without opening a browser unless deep is requested.',
     { deep: flag, browsers: list(choice('edge', 'chrome', 'chromium', 'firefox', 'webkit'), 5, 1) },
   ),
-  tool('navigate_tab', 'Navigate an owned background tab and wait for the page to load.', { tabId, url }, [
+  tool('navigate_tab', 'Navigate an owned background tab and wait for the page to load.', { tabId, url, observe: observationSchema }, [
     'tabId',
     'url',
   ]),
-  tool('reload_tab', 'Reload an owned background tab and wait for the page to load.', { tabId }, ['tabId']),
+  tool('reload_tab', 'Reload an owned background tab and wait for the page to load.', { tabId, observe: observationSchema }, ['tabId']),
   tool(
     'cdp_command',
     'Send a CDP method directly to the task tab. Chrome checks method support for the target.',

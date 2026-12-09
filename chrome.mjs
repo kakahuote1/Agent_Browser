@@ -5,6 +5,7 @@ import { connectCdp, debuggerEndpoint } from './chrome-cdp.mjs';
 import { browserMode, managedBrowserAvailable, scratchRoot } from './chrome-runtime.mjs';
 import { runTabWorkflow } from './tab-workflow.mjs';
 import { NetworkLog } from './network-log.mjs';
+import { normalizeLocatorFields } from './workflow.mjs';
 
 import { readFile, writeFile } from 'node:fs/promises';
 import manifest from './package.json' with { type: 'json' };
@@ -196,8 +197,7 @@ async function load(tab, method, params) {
   }
 }
 
-async function openTab({ url: value, name, policy, disposable = false, background = true }) {
-  if (background !== true) throw new Error('Owned Chrome tabs open in the background.');
+async function openTab({ url: value, name, policy, disposable = false }) {
   const pageUrl = validatedUrl(value);
   await connect();
   if (tabs.size >= 64) throw Error('Owned tab limit reached.');
@@ -254,7 +254,7 @@ async function openTab({ url: value, name, policy, disposable = false, backgroun
       );
     }
     if (pageUrl !== 'about:blank') await load(tab, 'Page.navigate', { url: pageUrl });
-    return { tabId: tab.id, ...(name && { name }), disposable: Boolean(contextId) };
+    return { tabId: tab.id, ...(name && { name }), disposable: Boolean(contextId), background: true };
   } catch (error) {
     if (!tab?.dialog || contextId) {
       if (contextId)
@@ -340,11 +340,13 @@ export function boundResult(tabId, value) {
     truncated: true,
     bytes,
     limit: max,
+    ...(value.tabId && { tabId: value.tabId, background: value.background, disposable: value.disposable }),
     completedCount: value.completed?.length,
     ...(value.restriction && { restriction: value.restriction }),
     ...(value.failedStep && {
       failedStep: value.failedStep,
       phase: value.phase,
+      code: value.code,
       error: value.error,
       resumeToken: value.resumeToken,
     }),
@@ -360,6 +362,22 @@ function runWorkflow(tab, steps, signal, failureScreenshot, diagnostics) {
     failureScreenshot,
     diagnostics,
   );
+}
+
+async function withObservation(tab, result, observe, signal) {
+  if (!observe || signal?.aborted) return result;
+  const options = observe === true ? {} : observe;
+  try {
+    const outcome = await runWorkflow(tab, [
+      { action: 'snapshot', interactive: true, maxNodes: 25, ...options },
+    ], signal);
+    return { ...result, ...(outcome.ok
+      ? { observation: outcome.completed[0].result }
+      : { observationError: outcome.error }) };
+  } catch (error) {
+    if (error instanceof BrowserRestriction) return { ...result, observationRestriction: error.restriction };
+    return { ...result, observationError: 'Could not read the page snapshot. Use snapshot to try the observation again.' };
+  }
 }
 export async function runChrome(name, args, signal) {
   signal?.throwIfAborted();
@@ -417,12 +435,13 @@ export async function runChrome(name, args, signal) {
   }
   if (name === 'open_tab') {
     const opened = await openTab(args);
+    const tab = tabs.get(opened.tabId);
+    const result = await withObservation(tab, opened, args.observe, signal);
     if (signal?.aborted) {
-      const tab = tabs.get(opened.tabId);
       if (tab && (!tab.dialog || tab.contextId)) await closeTab(tab);
       signal.throwIfAborted();
     }
-    return opened;
+    return boundResult(opened.tabId, result);
   }
   if (name === 'list_tabs') {
     return {
@@ -496,9 +515,10 @@ export async function runChrome(name, args, signal) {
       const pending = tab.resume;
       if (!pending || pending.token !== args.token)
         throw Error('Continuation expired or belongs to another tab.');
-      if (!args.guard.locators && !args.guard.ready && !args.guard.urlIs && !args.guard.response)
+      const guard = normalizeLocatorFields(args.guard, '/arguments/guard');
+      if (!guard.locators && !guard.ready && !guard.urlIs && !guard.response)
         throw Error('Supply a verifiable postcondition.');
-      const verified = await runWorkflow(tab, [{ action: 'assert', ...args.guard }], signal);
+      const verified = await runWorkflow(tab, [{ action: 'assert', ...guard }], signal);
       if (!verified.ok) return { ...verified, resumeToken: args.token };
       tab.resume = undefined;
       const next = pending.steps.length
@@ -507,9 +527,9 @@ export async function runChrome(name, args, signal) {
       return { ...next, recovered: true };
     }
     case 'navigate_tab':
-      return load(tab, 'Page.navigate', { url: validatedUrl(args.url) });
+      return withObservation(tab, await load(tab, 'Page.navigate', { url: validatedUrl(args.url) }), args.observe, signal);
     case 'reload_tab':
-      return load(tab, 'Page.reload', {});
+      return withObservation(tab, await load(tab, 'Page.reload', {}), args.observe, signal);
     case 'cdp_command': {
       const params = args.params ?? {};
       // Keep the underlying view size intact so clearing the override also

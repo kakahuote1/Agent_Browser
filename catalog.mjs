@@ -1,6 +1,6 @@
 import { restrictions } from './browser-restrictions.mjs';
 import { chromeTools } from './chrome.mjs';
-import { stepsSchema, checkedActions } from './workflow.mjs';
+import { stepsSchema, checkedActions, observedActions } from './workflow.mjs';
 import { playwrightTool } from './playwright-tools.mjs';
 
 const owned = new Map(chromeTools.map((item) => [item.name, item]));
@@ -300,8 +300,8 @@ const stepFields = {
   paste: 'locators clipboard',
   snapshot: 'depth maxNodes selector interactive since allFrames',
   find: 'locators contains',
-  wait: 'locators contains state ready urlIs response',
-  assert: 'locators contains state ready urlIs response',
+  wait: 'locators contains state ready urlIs urlMatch response',
+  assert: 'locators contains state ready urlIs urlMatch response',
   extract: 'mode row fields selector limit',
   click: 'locators clickMode button clicks',
   fill: 'locators value',
@@ -341,6 +341,7 @@ export async function argumentSchema(branch) {
     const name = route.slice(5);
     const fields = [...stepFields[name].split(' '), 'framePath', 'timeoutMs'];
     if (checkedActions.has(name)) fields.push('expect');
+    if (observedActions.has(name)) fields.push('observe');
     const properties = Object.fromEntries(fields.map((key) => [key, stepOptions[key]]));
     if (operation === 'tabs') properties.action = { type: 'string', const: branch.variant };
     if (properties.locators) properties.locator = stepOptions.locators.items;

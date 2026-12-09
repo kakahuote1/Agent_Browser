@@ -7,15 +7,16 @@ import { snapshotFrames, overlays } from './frame-index.mjs';
 import { watchResponse } from './response-watch.mjs';
 import { saveSessionResource } from './downloads.mjs';
 import { runSteps, stepsSchema } from './workflow.mjs';
+import { validateArguments } from './spec.mjs';
 import { validateFilePath, systemClipboard } from './task-files.mjs';
 let schemaCheck;
-function validateTree(steps, depth = 0) {
+function validateTree(steps, depth = 0, path = '/steps') {
   if (depth > 3) throw Error('Workflow nesting limit exceeded.');
   schemaCheck ??= new Ajv({ strict: false }).compile(stepsSchema);
-  if (!schemaCheck(steps)) throw Error('Invalid workflow: ' + JSON.stringify(schemaCheck.errors));
-  for (const step of steps) {
-    if (step.steps) validateTree(step.steps, depth + 1);
-    if (step.elseSteps?.length) validateTree(step.elseSteps, depth + 1);
+  validateArguments(schemaCheck, steps, path);
+  for (const [index, step] of steps.entries()) {
+    if (step.steps) validateTree(step.steps, depth + 1, `${path}/${index}/steps`);
+    if (step.elseSteps?.length) validateTree(step.elseSteps, depth + 1, `${path}/${index}/elseSteps`);
   }
 }
 function remainder(steps, path) {
@@ -41,6 +42,7 @@ export async function runTabWorkflow(
   const checkSteps = (items) => {
     for (const step of items) {
       enforce(tab.id, step.action);
+      if (step.observe) enforce(tab.id, 'snapshot');
       if (step.steps) checkSteps(step.steps);
       if (step.elseSteps) checkSteps(step.elseSteps);
     }
@@ -77,7 +79,8 @@ export async function runTabWorkflow(
       ),
     );
     const frame = async (path, ref, scroll = true) => {
-      if (!path && ref) path = [...tab.frameStates.values()].find((s) => s.state.refs.has(ref))?.path;
+      if (!path && ref) path = [...tab.frameStates.values()]
+        .find(({ state }) => state.refs.has(ref) || state.candidateRefs?.has(ref))?.path;
       const generation = tab.snapshotGeneration;
       const scope = await selectFrame(
         send,
@@ -98,7 +101,23 @@ export async function runTabWorkflow(
         tab.frameStates.set(scope.frameId, { path: path ?? [], state });
         return result;
       };
-      scope.nodeForRef = (ref) => tab.frameStates.get(scope.frameId)?.state.refs.get(ref);
+      scope.nodeForRef = (ref) => {
+        const state = tab.frameStates.get(scope.frameId)?.state;
+        return state?.refs.get(ref) ?? state?.candidateRefs?.get(ref);
+      };
+      scope.candidateRef = (backendNodeId) => {
+        if (!backendNodeId || generation !== tab.snapshotGeneration) return;
+        if (!tab.frameStates.has(scope.frameId))
+          scope.updateSnapshot({ nodes: [], truncated: false, settings: '' });
+        const { state } = tab.frameStates.get(scope.frameId);
+        const ref = `${state.namespace}:${backendNodeId}`;
+        if (state.refs.has(ref)) return ref;
+        state.candidateRefs ??= new Map();
+        if (state.candidateRefs.size >= 12 && !state.candidateRefs.has(ref))
+          state.candidateRefs.delete(state.candidateRefs.keys().next().value);
+        state.candidateRefs.set(ref, backendNodeId);
+        return ref;
+      };
       return scope;
     };
     const api = {

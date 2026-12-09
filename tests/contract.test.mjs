@@ -6,6 +6,20 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { browserTestEnv } from './browser-env.mjs';
 import { discover, selectBranch } from '../catalog.mjs';
 import { runDoctor } from '../doctor.mjs';
+import { watchResponse } from '../response-watch.mjs';
+
+test('response timeout reports the last matching status without exposing request data', async () => {
+  const watcher = watchResponse({ origin: 'https://example.test', path: '/submit', method: 'POST', status: 201 });
+  const url = 'https://example.test/submit?private=fixture-value';
+  watcher.event('Network.requestWillBeSent', { requestId: '1', request: { url, method: 'POST' } }, 'tab');
+  watcher.event('Network.responseReceived', { requestId: '1', response: { url, status: 403 } }, 'tab');
+  await assert.rejects(watcher.wait(Date.now()), (error) => {
+    assert.equal(error.details.code, 'TIMEOUT');
+    assert.deepEqual(error.details.observed, { requestSeen: true, responseStatus: 403, loadingFailed: false });
+    assert.ok(!JSON.stringify(error.details).includes('fixture-value'));
+    return true;
+  });
+});
 
 test('doctor reports an offline Chrome separately from the running MCP and Playwright', async () => {
   const result = await runDoctor(async () => { throw new Error('test endpoint offline'); });
@@ -65,7 +79,7 @@ test('a fresh MCP client can discover offline and rejects foreign session and ta
       { operation: 'navigate', tabId: 'foreign', arguments: { url: 'about:blank' } },
       { operation: 'evaluate', tabId: 'foreign', arguments: { function: '()=>1' } },
       { operation: 'snapshot', session: 'edge', tabId: 'foreign' },
-      { operation: 'tabs', arguments: { action: 'open', url: 'about:blank', background: false } },
+      { operation: 'tabs', arguments: { action: 'open', url: 'about:blank', background: 'false' } },
       { operation: 'tabs', session: 'isolated', instance: '../escape' },
     ])
       assert.equal((await call('action', args)).isError, true);

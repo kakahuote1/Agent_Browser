@@ -22,6 +22,7 @@ import manifest from './package.json' with { type: 'json' };
 import { BrowserRestriction } from './browser-restrictions.mjs';
 import { readProtocol } from './chrome-cdp.mjs';
 import { stopManagedBrowser } from './chrome-runtime.mjs';
+import { ArgumentError, validateArguments } from './spec.mjs';
 
 const server = new Server(
   { name: 'agent_browser', version: manifest.version },
@@ -65,12 +66,8 @@ function result(data) {
   }
   return {
     content: [{ type: 'text', text: JSON.stringify(data) }],
-    ...(data?.ok === false ? { isError: true } : {}),
+    ...(data?.ok === false ? { isError: true, structuredContent: data } : {}),
   };
-}
-
-function validate(check, args) {
-  if (!check(args)) throw new Error(validator.errorsText(check.errors, { dataVar: 'arguments' }));
 }
 
 async function roots() {
@@ -157,7 +154,7 @@ async function action(input, signal) {
   }
   const key = [operation, session, variant].join('/');
   if (!optionValidators.has(key)) optionValidators.set(key, validator.compile(await argumentSchema(branch)));
-  validate(optionValidators.get(key), args);
+  validateArguments(optionValidators.get(key), args, '/arguments');
   delete args.action;
   if (
     session === 'chrome' &&
@@ -172,11 +169,6 @@ async function action(input, signal) {
     delete args.locator;
   }
   if (route.startsWith('step:')) {
-    if (args.locator !== undefined) {
-      if (args.locators !== undefined) throw new Error('Supply locator or locators.');
-      args.locators = [args.locator];
-      delete args.locator;
-    }
     return result(
       boundResult(
         input.tabId,
@@ -237,7 +229,7 @@ async function action(input, signal) {
 async function invoke(name, args, signal) {
   const check = validators.get(name);
   if (!check) throw new Error('Unknown tool.');
-  validate(check, args);
+  validateArguments(check, args);
   if (name === 'agent_browser_find') {
     const catalog = await discover(args);
     if (args.format === 'structured')
@@ -278,7 +270,8 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
   } catch (error) {
     if (error instanceof BrowserRestriction) return result({ restriction: error.restriction });
     const message = error.message;
-    const code = /policy|allowlist|outside scenario/.test(message)
+    const code = error instanceof ArgumentError ? 'INVALID_ARGUMENT'
+      : /policy|allowlist|outside scenario/.test(message)
       ? 'POLICY_DENIED'
       : /timed out|timeout/i.test(message)
         ? 'TIMEOUT'
@@ -289,8 +282,10 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
             : 'OPERATION_FAILED';
     return {
       isError: true,
-      structuredContent: { ok: false, code, error: message },
-      content: [{ type: 'text', text: message }],
+      structuredContent: { ok: false, code, error: message, ...(error instanceof ArgumentError && { details: error.details }) },
+      content: [{ type: 'text', text: error instanceof ArgumentError ? JSON.stringify({
+        code, error: message, details: error.details,
+      }) : message }],
     };
   } finally {
     pending.delete(job);

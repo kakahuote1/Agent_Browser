@@ -9,6 +9,25 @@ export const object = (properties, required = []) => ({
   required,
 });
 export const choice = (...values) => ({ type: 'string', enum: values });
+export class ArgumentError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.details = details;
+  }
+}
+
+export function validateArguments(check, value, path = '') {
+  if (check(value)) return;
+  const issue = check.errors[0];
+  const parameter = issue.params.additionalProperty ?? issue.params.missingProperty;
+  const field = path + issue.instancePath + (parameter ? '/' + parameter : '');
+  const expected = issue.params.allowedValues ?? issue.params.allowedValue ?? issue.params.type;
+  throw new ArgumentError(`${field || 'Arguments'} ${issue.message}.`, {
+    field: field || '/',
+    ...(expected !== undefined && { expected }),
+    ...(issue.keyword === 'additionalProperties' && { hint: 'Use the fields shown by agent_browser_find for this operation.' }),
+  });
+}
 export const label = { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,48}$' };
 const coordinate = { type: 'number', minimum: 0, maximum: 32768 };
 export const clip = object(

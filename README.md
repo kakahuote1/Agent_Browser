@@ -187,6 +187,12 @@ agent-browser-mcp --help        查看帮助信息
 
 ### 2. 多步工作流与单步后置校验（`agent_browser_workflow`）
 
+- 单步、工作流步骤和 `expect` / `guard` 都支持 `locator` 或 `locators`。`{ "css": ".choice", "text": "确认" }` 匹配同时满足两项的元素；列表中的定位器按顺序尝试。匹配到多个元素时，错误结果可提供候选数量和当前帧的少量 `ref`。
+- Chrome 的 `press` 支持 `Esc`、`Ctrl+a`、`Cmd+a`、`PageUp`、`PageDown` 等写法。`Cmd` 对应 `Meta`。`urlIs` 默认精确比较；`urlMatch: "ignore_trailing_slash"` 可显式忽略 HTTP(S) 路径末尾的一个斜杠。
+- `tabs/open`、导航和输入操作可加 `observe: true`，在同一次调用返回交互快照。传入 `observe: { "since": "<revision>" }` 请求增量。`background: false` 也会在后台打开，返回 `background: true`。
+- `network/log` 和 `network/export` 的 `hostname` 接受域名、带端口的主机名或 HTTP(S) URL。过滤按实际主机名，结果回显该主机名。网络记录继续使用脱敏的来源和状态信息。
+- 流程失败时，`pending` 表示尚无动作发出，`dispatch-attempted` 表示结果不确定，`dispatched` 表示已发出动作。后两种可能带 `resumeToken`，先检查业务状态，再用 `continue` 执行剩余步骤。
+
 在动作发出前先监听目标 HTTP 响应，点击后同时校验响应状态与页面提示（支持跨 iframe 的快照引用 `ref`）：
 
 ```json

@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { STATUS_CODES } from 'node:http';
 import { writeFile } from 'node:fs/promises';
+import { ArgumentError } from './spec.mjs';
 
 const methods = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'CONNECT', 'TRACE']);
 const resources = new Set([
@@ -38,11 +39,23 @@ function milliseconds(start, end) {
 
 function matches(entry, { hostname, status, statusClass, resourceType }) {
   return (
-    (!hostname || entry.hostname === hostname.toLowerCase()) &&
+    (!hostname || entry.hostname === hostname) &&
     (status === undefined || status === entry.status) &&
     (!statusClass || statusClass === Math.floor(entry.status / 100) + 'xx') &&
     (!resourceType || entry.resourceType.toLowerCase() === resourceType.toLowerCase())
   );
+}
+
+function parseHostname(value) {
+  const input = value.trim();
+  const hasScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(input);
+  const address = URL.parse(hasScheme ? input : `https://${input}`);
+  if (!input || (!hasScheme && /[/?#\\@]/.test(input)) || !address ||
+      !['https:', 'http:'].includes(address.protocol) || address.username || address.password || !address.hostname)
+    throw new ArgumentError('Use a hostname, host:port, or HTTP(S) URL without credentials.', {
+      field: '/arguments/hostname', hint: 'For example, example.com or https://example.com:8443.',
+    });
+  return address.hostname.toLowerCase();
 }
 
 function harEntry({
@@ -186,8 +199,11 @@ export class NetworkLog {
   }
 
   list(filter) {
-    const entries = this.#entries.filter((entry) => matches(entry, filter));
-    return { ...this.status(), matches: entries.length, entries: entries.slice(-(filter.limit ?? 100)) };
+    const hostname = filter.hostname === undefined ? undefined : parseHostname(filter.hostname);
+    const applied = { ...filter, hostname };
+    const entries = this.#entries.filter((entry) => matches(entry, applied));
+    return { ...this.status(), ...(hostname && { hostname }), matches: entries.length,
+      entries: entries.slice(-(filter.limit ?? 100)) };
   }
 
   async export({ outputPath, ...filter }) {

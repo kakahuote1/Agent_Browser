@@ -5,7 +5,7 @@ import { writeFile } from 'node:fs/promises';
 import { setTimeout as pause } from 'node:timers/promises';
 import { readSnapshot } from './snapshots.mjs';
 
-import { fileCheck, responseFilter, clip, fields, choice, list, text } from './spec.mjs';
+import { fileCheck, responseFilter, clip, fields, choice, list, text, object, flag, integer, ArgumentError } from './spec.mjs';
 import { checkFile, verifiedDownload, validateFilePath } from './task-files.mjs';
 
 const locatorSchema = {
@@ -27,6 +27,15 @@ const locatorSchema = {
   additionalProperties: false,
 };
 const locatorList = { type: 'array', minItems: 1, maxItems: 5, items: locatorSchema };
+const locatorFields = { locator: locatorSchema, locators: locatorList };
+const urlMatch = {
+  ...choice('exact', 'ignore_trailing_slash'),
+  description: 'Defaults to exact. The alternative ignores one trailing pathname slash on an HTTP(S) URL.',
+};
+export const observationSchema = {
+  anyOf: [flag, object({ selector: text, since: text, maxNodes: integer(1, 100) })],
+  description: 'Return a compact interactive snapshot after success. Use since to request a delta.',
+};
 const operations = [
   'navigate',
   'reload',
@@ -67,6 +76,7 @@ export const stepsSchema = {
       state: choice('visible', 'hidden', 'enabled', 'disabled', 'checked', 'unchecked'),
       ready: choice('interactive', 'complete'),
       urlIs: text,
+      urlMatch,
       response: responseFilter,
       button: choice('left', 'right'),
       clicks: { type: 'integer', minimum: 1, maximum: 2 },
@@ -81,11 +91,12 @@ export const stepsSchema = {
       annotate: { type: 'boolean' },
       tabName: text,
       clipboard: choice('task', 'system'),
-      locators: locatorList,
+      ...locatorFields,
+      observe: observationSchema,
       to: locatorList,
       url: { type: 'string' },
       value: { type: 'string' },
-      key: { type: 'string' },
+      key: { type: 'string', description: 'Use Enter, Escape, Space, PageUp, PageDown, or a shortcut such as Control+a.' },
       values: { type: 'array', minItems: 1, items: { type: 'string' } },
       files: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' } },
       contains: { type: 'string' },
@@ -142,7 +153,8 @@ export const stepsSchema = {
           response: responseFilter,
           ready: choice('interactive', 'complete'),
           urlIs: text,
-          locators: locatorList,
+          urlMatch,
+          ...locatorFields,
           contains: { type: 'string' },
         },
         description: 'For input actions, wait for this result after one dispatch.',
@@ -171,6 +183,7 @@ export const checkedActions = new Set([
   'check',
   'paste',
 ]);
+export const observedActions = new Set([...checkedActions, 'navigate', 'reload']);
 const requiredLocators = new Set([
   'find',
   'wait',
@@ -194,6 +207,8 @@ const keys = {
   Delete: 'Delete',
   Home: 'Home',
   End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
   Space: ' ',
   ArrowUp: 'ArrowUp',
   ArrowDown: 'ArrowDown',
@@ -208,33 +223,63 @@ const keyCodes = {
   Delete: 46,
   Home: 36,
   End: 35,
+  PageUp: 33,
+  PageDown: 34,
   Space: 32,
   ArrowUp: 38,
   ArrowDown: 40,
   ArrowLeft: 37,
   ArrowRight: 39,
 };
+const keyNames = new Map(Object.keys(keys).map((name) => [name.toLowerCase(), name]));
+keyNames.set('esc', 'Escape');
+keyNames.set('spacebar', 'Space');
+const modifierNames = new Map([
+  ['control', 'Control'], ['ctrl', 'Control'], ['alt', 'Alt'], ['shift', 'Shift'],
+  ['meta', 'Meta'], ['cmd', 'Meta'], ['command', 'Meta'],
+]);
+
+export function normalizeLocatorFields(value, path) {
+  if (value.locator === undefined) return value;
+  if (value.locators !== undefined) {
+    throw new ArgumentError(`Supply only one of ${path}/locator and ${path}/locators.`, {
+      field: path + '/locator', hint: 'Use locator for one target or locators for ordered alternatives.',
+    });
+  }
+  const { locator, ...rest } = value;
+  return { ...rest, locators: [locator] };
+}
+
+function normalizeKey(value) {
+  if (typeof value !== 'string') return;
+  if (value === ' ') return 'Space';
+  const pieces = value.split('+').map((piece) => piece.trim());
+  const last = pieces.pop();
+  const modifiers = pieces.map((piece) => modifierNames.get(piece.toLowerCase()));
+  const key = keyNames.get(last.toLowerCase()) ?? (/^[A-Za-z0-9]$/.test(last) ? last : undefined);
+  if (key && modifiers.length <= 3 && modifiers.every(Boolean) && new Set(modifiers).size === modifiers.length)
+    return [...modifiers, key].join('+');
+}
 const extractionModes = new Set(['text', 'links', 'html', 'jsonld']);
 
 export { validateFilePath } from './task-files.mjs';
 
-function validateLocators(list, allowPoint = false) {
+function validateLocators(list, allowPoint = false, path = '/locators') {
   if (!Array.isArray(list) || list.length < 1 || list.length > 5)
-    throw new Error('Provide one to five locators.');
-  for (const locator of list) {
-    if (!locator || typeof locator !== 'object') throw new Error('Invalid locator.');
+    throw new ArgumentError('Provide one to five locators.', {
+      field: path, hint: 'Use locator for one target or locators for ordered alternatives.',
+    });
+  for (const [index, locator] of list.entries()) {
+    const field = `${path}/${index}`;
+    if (!locator || typeof locator !== 'object') throw new ArgumentError('Invalid locator.', { field });
     const fields = Object.keys(locator).filter((k) => k !== 'within');
     if (locator.within !== undefined && (typeof locator.within !== 'string' || !locator.within.trim()))
-      throw Error('Invalid locator scope.');
+      throw new ArgumentError('Use a nonempty CSS selector for the locator scope.', { field: field + '/within' });
     const validText = (value) => typeof value === 'string' && value.trim().length > 0 && value.length <= 2000;
     if (
-      fields.length === 1 &&
-      (validText(locator.css) ||
-        validText(locator.text) ||
-        validText(locator.ref) ||
-        validText(locator.label) ||
-        validText(locator.placeholder) ||
-        validText(locator.testId))
+      (fields.length === 1 && ['css', 'text', 'ref', 'label', 'placeholder', 'testId']
+        .some((field) => validText(locator[field]))) ||
+      (fields.length === 2 && validText(locator.css) && validText(locator.text))
     )
       continue;
     if (
@@ -252,7 +297,7 @@ function validateLocators(list, allowPoint = false) {
       locator.y >= 0
     )
       continue;
-    throw new Error('Use a snapshot ref, CSS, exact text, role/name, or an explicit pointer coordinate.');
+    throw new ArgumentError('Use a ref, CSS with optional exact text, exact text, role/name, or a pointer coordinate.', { field });
   }
 }
 
@@ -265,6 +310,10 @@ function validateStep(step) {
     throw new Error('timeoutMs must be between 100 and 45000.');
   }
   const { action } = step;
+  if (step.observe !== undefined && !observedActions.has(action))
+    throw new ArgumentError('Use observe after navigation or an input action.', { field: '/observe' });
+  if (step.urlMatch !== undefined && (!step.urlIs || !['wait', 'assert'].includes(action)))
+    throw new ArgumentError('Use urlMatch with urlIs on a wait or assert.', { field: '/urlMatch' });
   if (step.response && !['wait', 'assert'].includes(action))
     throw Error('Use expect.response for actions or response on a wait.');
   if ((step.clicks || step.button) && action !== 'click')
@@ -298,7 +347,7 @@ function validateStep(step) {
   ) {
     validateLocators(step.locators, pointerActions.has(action));
   }
-  if (action === 'drag') validateLocators(step.to, true);
+  if (action === 'drag') validateLocators(step.to, true, '/to');
   if (action === 'navigate' && typeof step.url !== 'string') throw new Error('Provide a URL.');
   if (['fill', 'type'].includes(action) && typeof step.value !== 'string')
     throw new Error('Provide a text value.');
@@ -312,25 +361,22 @@ function validateStep(step) {
       typeof expect !== 'object' ||
       Array.isArray(expect) ||
       Object.keys(expect).some(
-        (key) => !['locators', 'contains', 'state', 'response', 'urlIs', 'ready'].includes(key),
+        (key) => !['locators', 'contains', 'state', 'response', 'urlIs', 'urlMatch', 'ready'].includes(key),
       ) ||
       (expect.contains !== undefined && typeof expect.contains !== 'string')
     ) {
       throw new Error('Use expect.locators and optional expect.contains after an input action.');
     }
-    if (expect.locators) validateLocators(expect.locators);
+    if (expect.locators) validateLocators(expect.locators, false, '/expect/locators');
     else if (!expect.response && !expect.urlIs && !expect.ready)
       throw Error('Provide a verification condition.');
+    if (expect.urlMatch !== undefined && !expect.urlIs)
+      throw new ArgumentError('Use urlMatch with expect.urlIs.', { field: '/expect/urlMatch' });
   }
-  if (
-    action === 'press' &&
-    (!(typeof step.key === 'string') ||
-      !/^(?:(?:Control|Shift|Alt|Meta)\+){0,3}(?:[A-Za-z0-9]|Enter|Tab|Escape|Backspace|Delete|Home|End|Space|Arrow(?:Up|Down|Left|Right))$/.test(
-        step.key,
-      ))
-  ) {
-    throw new Error('Use a standard key name or a single letter or digit.');
-  }
+  if (action === 'press' && !step.key)
+    throw new ArgumentError('Use a standard key name or a single letter or digit.', {
+      field: '/key', hint: 'Examples: Enter, Escape, Space, PageDown, Control+a.',
+    });
   if (
     action === 'select' &&
     (!Array.isArray(step.values) ||
@@ -446,14 +492,26 @@ function inspectDocument(input, ...referencedNodes) {
     if (control?.matches('input[type=file]')) return 'workflow.file_picker';
     if (target && target.toLowerCase() !== '_self') return 'workflow.popup';
   };
-  if (action === 'documentState')
+  if (action === 'documentState') {
+    function normalizedUrl(value) {
+      const address = URL.parse(value);
+      if (!address || !['https:', 'http:'].includes(address.protocol)) return value;
+      if (address.pathname.length > 1) address.pathname = address.pathname.replace(/\/$/, '');
+      return address.href;
+    }
+    const actual = location.href;
+    const matchesUrl = !input.urlIs || actual === input.urlIs || (
+      input.urlMatch === 'ignore_trailing_slash' && normalizedUrl(actual) === normalizedUrl(input.urlIs)
+    );
+    const readyState = document.readyState;
     return {
       matched:
-        (!input.urlIs || location.href === input.urlIs) &&
-        (!input.ready ||
-          document.readyState === input.ready ||
-          (input.ready === 'interactive' && document.readyState === 'complete')),
+        matchesUrl && (!input.ready || readyState === input.ready ||
+          (input.ready === 'interactive' && readyState === 'complete')),
+      readyState,
+      ...(input.urlIs && { urlMatches: matchesUrl }),
     };
+  }
   if (action === 'rows') {
     const scope = input.selector ? document.querySelector(input.selector) : document;
     if (!scope) throw Error('Region missing.');
@@ -514,6 +572,7 @@ function inspectDocument(input, ...referencedNodes) {
   }
 
   let issue = 'No locator matched an actionable element.';
+  let ambiguous;
   for (const [index, locator] of locators.entries()) {
     if (locator.x !== undefined) {
       if (locator.x >= innerWidth || locator.y >= innerHeight) continue;
@@ -545,7 +604,11 @@ function inspectDocument(input, ...referencedNodes) {
         const node = referencedNodes[locator.refIndex];
         candidates =
           node?.isConnected && node.ownerDocument === document && node.nodeType === 1 ? [node] : [];
-      } else if (locator.css) candidates = query(locator.css);
+      } else if (locator.css) {
+        candidates = query(locator.css);
+        if (locator.text !== undefined)
+          candidates = candidates.filter((el) => normalize(el.innerText) === normalize(locator.text));
+      }
       else if (locator.testId)
         candidates = query('[data-testid]').filter((el) => el.getAttribute('data-testid') === locator.testId);
       else if (locator.placeholder)
@@ -576,17 +639,22 @@ function inspectDocument(input, ...referencedNodes) {
           ? interactive
           : matches.filter((el) => !matches.some((child) => child !== el && el.contains(child)));
       }
+      if (locator.within) candidates = candidates.filter((el) => el.closest(locator.within));
     } catch {
       issue = 'A locator contains invalid selector syntax.';
       continue;
     }
-    if (locator.within) candidates = candidates.filter((el) => el.closest(locator.within));
     if (input.state === 'hidden' && !candidates.some(visible)) return { locatorIndex: index, matched: true };
-    const hits = candidates.filter((node) => action === 'upload' || visible(node));
+    const hits = candidates.filter((node) => action === 'upload' || input.inspectFor === 'upload' || visible(node));
     if (hits.length !== 1) {
-      if (hits.length > 1) issue = 'A locator matched multiple elements.';
+      if (hits.length > 1) {
+        if (action === 'candidateNodes') return hits.slice(0, 3);
+        issue = 'A locator matched multiple elements.';
+        ambiguous = { locatorIndex: index, count: hits.length };
+      }
       continue;
     }
+    if (action === 'candidateNodes') return [];
     const el = hits[0];
     if (contains !== undefined && !(el.innerText ?? el.textContent ?? '').includes(contains)) {
       issue = 'The expected text is not present.';
@@ -612,10 +680,11 @@ function inspectDocument(input, ...referencedNodes) {
     }
     if (action === 'check') {
       if (!el.matches('input[type=checkbox],input[type=radio]') || el.disabled) continue;
-      if (el.checked !== input.checked) el.click();
+      const dispatched = el.checked !== input.checked;
+      if (dispatched) el.click();
       if (el.checked !== input.checked)
-        return { blocked: 'The control rejected the requested checked state.' };
-      return { locatorIndex: index, checked: el.checked };
+        return { blocked: 'The control rejected the requested checked state.', dispatched };
+      return { locatorIndex: index, checked: el.checked, dispatched };
     }
     if (action === 'contextmenu') {
       el.dispatchEvent(
@@ -670,7 +739,7 @@ function inspectDocument(input, ...referencedNodes) {
       }
       el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
-      return { locatorIndex: index };
+      return { locatorIndex: index, dispatched: true };
     }
     if (action === 'select') {
       if (!(el instanceof HTMLSelectElement) || (!el.multiple && values.length !== 1)) continue;
@@ -688,7 +757,7 @@ function inspectDocument(input, ...referencedNodes) {
       });
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
-      return { locatorIndex: index };
+      return { locatorIndex: index, dispatched: true };
     }
     if (action === 'upload') {
       if (!el.matches('input[type=file]')) continue;
@@ -720,16 +789,30 @@ function inspectDocument(input, ...referencedNodes) {
     }
     return { locatorIndex: index, x, y };
   }
-  return { issue };
+  if (action === 'candidateNodes') return [];
+  return { issue, ...(ambiguous && { ambiguous }) };
 }
 
-async function evaluate(scope, input, returnByValue = true) {
+async function evaluate(scope, input, returnByValue = true, markDispatch) {
   const { send, frameId } = scope;
   const { executionContextId } = await send('Page.createIsolatedWorld', {
     frameId,
     worldName: 'agent-browser-workflow',
   });
   const refs = input.locators?.filter((locator) => locator.ref) ?? [];
+  const canMutate = ['check', 'contextmenu', 'fill', 'select', 'click'].includes(input.action) || input.activate;
+  const evaluateInPage = async (method, args) => {
+    try {
+      const response = await send(method, args);
+      const output = response.result?.value;
+      if (output?.input === 'dom' || output?.dispatched) markDispatch?.('dispatched');
+      else if (canMutate && response.exceptionDetails) markDispatch?.('dispatch-attempted');
+      return response;
+    } catch (error) {
+      if (canMutate && !(error instanceof BrowserRestriction)) markDispatch?.('dispatch-attempted');
+      throw error;
+    }
+  };
   let result;
   if (refs.length) {
     const handles = [];
@@ -740,13 +823,14 @@ async function evaluate(scope, input, returnByValue = true) {
       for (const { ref } of refs) {
         const backendNodeId = scope.nodeForRef(ref);
         if (!backendNodeId)
-          throw new Error(
+          throw new LocatorError(
             'This ref belongs to another or expired snapshot. Take a fresh snapshot for this tab and frame.',
+            { code: 'HANDLE_INVALID', hint: 'Take a snapshot of this tab and frame and use a current ref.' },
           );
         const { object } = await send('DOM.resolveNode', { backendNodeId, executionContextId });
         handles.push({ objectId: object.objectId });
       }
-      result = await send('Runtime.callFunctionOn', {
+      result = await evaluateInPage('Runtime.callFunctionOn', {
         executionContextId,
         functionDeclaration: inspectDocument.toString(),
         arguments: [{ value: { ...input, locators } }, ...handles],
@@ -760,7 +844,7 @@ async function evaluate(scope, input, returnByValue = true) {
       );
     }
   } else {
-    result = await send('Runtime.evaluate', {
+    result = await evaluateInPage('Runtime.evaluate', {
       contextId: executionContextId,
       expression: '(' + inspectDocument.toString() + ')(' + JSON.stringify(input) + ')',
       returnByValue,
@@ -770,13 +854,52 @@ async function evaluate(scope, input, returnByValue = true) {
   return returnByValue ? result.result.value : result.result;
 }
 
-class LocatorError extends Error {}
+class LocatorError extends Error {
+  constructor(message, details) {
+    super(message);
+    this.details = details;
+  }
+}
 
-async function locate(frame, step, deadline, activate = false) {
+async function describeCandidates(scope, locator, inspectFor) {
+  if (!scope.candidateRef) return [];
+  const { objectId } = await evaluate(scope, { action: 'candidateNodes', locators: [locator], inspectFor }, false);
+  if (!objectId) return [];
+  const children = [];
+  try {
+    const { result } = await scope.send('Runtime.getProperties', { objectId, ownProperties: true }, 500);
+    for (const item of result) {
+      if (/^[0-2]$/.test(item.name) && item.value?.objectId) children.push(item.value.objectId);
+    }
+    return await Promise.all(children.map(async (id) => {
+      const [{ node }, { result: info }] = await Promise.all([
+        scope.send('DOM.describeNode', { objectId: id, depth: 0 }, 500),
+        scope.send('Runtime.callFunctionOn', {
+          objectId: id,
+          functionDeclaration: `function () { return {
+            role: this.getAttribute('role') || this.localName,
+            name: (this.getAttribute('aria-label') || this.innerText || '').trim().slice(0, 120)
+          }; }`,
+          returnByValue: true,
+        }, 500),
+      ]);
+      const ref = scope.candidateRef(node.backendNodeId);
+      return { ...info.value, ...(ref && { ref }) };
+    }));
+  } finally {
+    await Promise.allSettled([objectId, ...children].map((id) =>
+      scope.send('Runtime.releaseObject', { objectId: id }, 500),
+    ));
+  }
+}
+
+async function locate(frame, step, deadline, activate = false, markDispatch) {
   let lastIssue;
+  let ambiguous;
+  let scope;
   do {
     const { action, locators, contains, value, values, clickMode } = step;
-    const scope = await frame(step.framePath, locators?.find((l) => l.ref)?.ref);
+    scope = await frame(step.framePath, locators?.find((l) => l.ref)?.ref);
     const target = await evaluate(
       scope,
       {
@@ -791,6 +914,7 @@ async function locate(frame, step, deadline, activate = false) {
         checked: step.checked ?? true,
       },
       action !== 'upload',
+      markDispatch,
     );
     if (action === 'upload' && target.subtype === 'node') return { ...target, send: scope.send };
     if (step.action === 'upload' && target.objectId) {
@@ -804,9 +928,20 @@ async function locate(frame, step, deadline, activate = false) {
       return target.x === undefined ? target : { ...target, x: target.x + scope.x, y: target.y + scope.y };
     }
     lastIssue = target.issue ?? 'No unique file input matched.';
+    ambiguous = target.ambiguous;
     if (Date.now() < deadline) await pause(120);
   } while (Date.now() < deadline);
-  throw new LocatorError(lastIssue);
+  if (ambiguous) {
+    const candidates = await describeCandidates(scope, step.locators[ambiguous.locatorIndex], step.action)
+      .catch(() => []);
+    throw new LocatorError(lastIssue, {
+      code: 'LOCATOR_AMBIGUOUS', ...ambiguous, candidates,
+      hint: 'Use a candidate ref or narrow the locator with a surrounding CSS selector.',
+    });
+  }
+  throw new LocatorError(lastIssue, {
+    code: 'LOCATOR_NOT_READY', hint: 'Inspect this frame and refine the locator or wait for the requested state.',
+  });
 }
 
 async function click(send, { x, y }, button = 'left', clicks = 1) {
@@ -824,13 +959,30 @@ async function click(send, { x, y }, button = 'left', clicks = 1) {
   }
 }
 
-async function execute(step, deadline, api) {
-  const { send, frame, navigate, reload, download } = api;
+async function execute(step, deadline, api, markDispatch) {
+  const { frame, navigate, reload, download } = api;
   const action = step.action;
+  const dispatch = async (run) => {
+    try {
+      const result = await run();
+      markDispatch?.('dispatched');
+      return result;
+    } catch (error) {
+      if (!(error instanceof BrowserRestriction)) markDispatch?.('dispatch-attempted');
+      throw error;
+    }
+  };
+  const send = (method, params, timeout) => {
+    const run = () => api.send(method, params, timeout);
+    const writesPage = method.startsWith('Input.') &&
+      (params.type !== 'mouseMoved' || action === 'hover');
+    return writesPage || method === 'Page.navigate' ? dispatch(run) : run();
+  };
   if (action === 'wait' || action === 'assert') return verify(step, deadline, api);
   if (action === 'open_link') {
     const target = await locate(frame, { ...step, action: 'linkAddress' }, deadline);
-    return api.openLink(target.href, step.tabName);
+    const address = api.validateUrl(target.href);
+    return dispatch(() => api.openLink(address, step.tabName));
   }
   if (action === 'paste') {
     const value = await api.clipboard(step.clipboard ?? 'task');
@@ -842,8 +994,8 @@ async function execute(step, deadline, api) {
     if (!step.fields) throw Error('Structured extraction requires named fields.');
     return evaluate(await frame(step.framePath), { ...step, action: 'rows', limit: step.limit ?? 50 });
   }
-  if (action === 'navigate') return navigate(step.url);
-  if (action === 'reload') return reload();
+  if (action === 'navigate') return dispatch(() => navigate(step.url));
+  if (action === 'reload') return dispatch(reload);
   if (action === 'extract')
     return evaluate(await frame(step.framePath), { action, mode: step.mode ?? 'text' });
   if (action === 'snapshot' && step.allFrames) return api.frameSnapshot(step);
@@ -934,27 +1086,25 @@ async function execute(step, deadline, api) {
         if (!api.canDownload) {
           const address =
             step.url ?? (await locate(frame, { ...step, action: 'linkAddress' }, deadline)).href;
-          return api.sessionDownload(
-            await frame(step.framePath),
-            api.validateUrl(address),
-            destination,
-            deadline,
-          );
+          const scope = await frame(step.framePath);
+          const url = api.validateUrl(address);
+          return dispatch(() => api.sessionDownload(scope, url, destination, deadline));
         }
         return download(destination, deadline, async () => {
-          if (step.url === undefined) return locate(frame, step, deadline, true);
+          if (step.url === undefined) return locate(frame, step, deadline, true, markDispatch);
           const response = await send('Page.navigate', { url: api.validateUrl(step.url) });
           if (!response.isDownload) throw new Error('The URL did not start a browser download.');
         });
       }),
     );
-  if (step.button === 'right') return locate(frame, { ...step, action: 'contextmenu' }, deadline);
+  if (step.button === 'right') return locate(frame, { ...step, action: 'contextmenu' }, deadline, false, markDispatch);
   if (step.clicks === 2) step = { ...step, clickMode: 'native' };
   const target = await locate(
     frame,
     step,
     deadline,
     action === 'click' && (api.canDownload || step.clickMode === 'dom'),
+    markDispatch,
   );
   if (action === 'click' && target.input !== 'dom') await click(send, target, step.button, step.clicks);
   if (action === 'hover')
@@ -962,7 +1112,7 @@ async function execute(step, deadline, api) {
   if (action === 'type') await send('Input.insertText', { text: step.value });
   if (action === 'upload') {
     try {
-      await target.send('DOM.setFileInputFiles', { objectId: target.objectId, files: step.files });
+      await dispatch(() => target.send('DOM.setFileInputFiles', { objectId: target.objectId, files: step.files }));
     } finally {
       await target.send('Runtime.releaseObject', { objectId: target.objectId }).catch(() => {});
     }
@@ -1010,17 +1160,16 @@ async function verify(condition, deadline, api) {
   if (condition.ready || condition.urlIs) {
     for (;;) {
       api.verifyInteraction();
-      if (
-        (
-          await evaluate(await api.frame(condition.framePath), {
-            action: 'documentState',
-            ready: condition.ready,
-            urlIs: condition.urlIs,
-          })
-        ).matched
-      )
-        break;
-      if (Date.now() >= deadline) throw Error('Document condition timed out.');
+      const { matched, ...observed } = await evaluate(await api.frame(condition.framePath), {
+        action: 'documentState',
+        ready: condition.ready,
+        urlIs: condition.urlIs,
+        urlMatch: condition.urlMatch,
+      });
+      if (matched) break;
+      if (Date.now() >= deadline) throw new LocatorError('Document condition timed out.', {
+        code: 'TIMEOUT', observed, hint: 'Check the current page and refine the expected URL or ready state.',
+      });
       await pause(80);
     }
   }
@@ -1031,8 +1180,21 @@ async function verify(condition, deadline, api) {
 export async function runSteps(steps, api) {
   if (!Array.isArray(steps) || steps.length < 1 || steps.length > 30)
     throw new Error('Provide one to thirty steps.');
-  function validate(step, nesting = 0) {
-    validateStep(step);
+  function prepare(raw, path, nesting = 0) {
+    const step = { ...normalizeLocatorFields(raw, path) };
+    if (step.expect && typeof step.expect === 'object' && !Array.isArray(step.expect))
+      step.expect = normalizeLocatorFields(step.expect, path + '/expect');
+    if (step.action === 'press') step.key = normalizeKey(step.key);
+    try {
+      validateStep(step);
+    } catch (error) {
+      let field = error.details?.field ?? '';
+      if (raw.locator !== undefined) field = field.replace(/^\/locators\/0(?=\/|$)/, '/locator');
+      if (raw.expect?.locator !== undefined)
+        field = field.replace(/^\/expect\/locators\/0(?=\/|$)/, '/expect/locator');
+      error.details = { ...error.details, field: path + field };
+      throw error;
+    }
     if (step.action === 'navigate' || (step.action === 'download' && step.url !== undefined))
       api.validateUrl(step.url);
     if (api.canDownload && ['hover', 'type', 'press', 'drag', 'drop'].includes(step.action)) {
@@ -1046,7 +1208,7 @@ export async function runSteps(steps, api) {
         'Use a regular background Chrome tab or headless Edge for screenshots. This disposable Chrome target has no screenshot surface.',
       );
     }
-    if (!['if', 'repeat'].includes(step.action)) return;
+    if (!['if', 'repeat'].includes(step.action)) return step;
     if (
       nesting >= 3 ||
       !Array.isArray(step.steps) ||
@@ -1057,13 +1219,19 @@ export async function runSteps(steps, api) {
     ) {
       throw new Error('Provide nested steps for the branch or loop, with at most three levels.');
     }
-    for (const child of [...step.steps, ...(step.elseSteps ?? [])]) validate(child, nesting + 1);
+    step.steps = step.steps.map((child, index) => prepare(child, `${path}/steps/${index}`, nesting + 1));
+    if (step.elseSteps) step.elseSteps = step.elseSteps.map((child, index) =>
+      prepare(child, `${path}/elseSteps/${index}`, nesting + 1),
+    );
+    return step;
   }
+  const prepared = [];
   for (const [index, step] of steps.entries()) {
     try {
-      validate(step);
+      prepared.push(prepare(step, '/steps/' + index));
     } catch (error) {
-      return { ok: false, failedStep: index + 1, error: error.message, completed: [] };
+      return { ok: false, failedStep: index + 1, phase: 'pending', code: 'INVALID_ARGUMENT',
+        error: error.message, details: error.details, completed: [] };
     }
   }
   const completed = [];
@@ -1086,7 +1254,7 @@ export async function runSteps(steps, api) {
           try {
             await locate(api.frame, { ...step, action: 'assert' }, stepDeadline);
           } catch (error) {
-            if (!(error instanceof LocatorError)) throw error;
+            if (!(error instanceof LocatorError) || error.details?.code !== 'LOCATOR_NOT_READY') throw error;
             matched = false;
           }
           api.verifyInteraction();
@@ -1105,13 +1273,9 @@ export async function runSteps(steps, api) {
         } else {
           const filter = step.expect?.response ?? step.response;
           if (filter) disarm = await api.armResponse(filter);
-          if (
-            checkedActions.has(step.action) ||
-            ['navigate', 'open_link', 'download', 'reload'].includes(step.action)
-          )
-            phase = 'dispatch-attempted';
-          const result = await execute(step, stepDeadline, api);
-          phase = 'dispatched';
+          const result = await execute(step, stepDeadline, api, (outcome) => {
+            if (phase !== 'dispatched') phase = outcome;
+          });
           api.verifyInteraction();
           const detail = { ...entry, result, elapsedMs: Date.now() - started };
           completed.push(detail);
@@ -1120,11 +1284,25 @@ export async function runSteps(steps, api) {
             try {
               await verify({ ...step.expect, framePath: step.framePath }, stepDeadline, api);
             } catch (error) {
-              if (!(error instanceof LocatorError)) throw error;
-              throw new Error(`The action was dispatched once. Verification failed: ${error.message}`);
+              if (error instanceof BrowserRestriction) throw error;
+              throw new LocatorError(`The action completed but verification failed: ${error.message}`, {
+                ...error.details, code: 'VERIFICATION_FAILED',
+              });
             }
             api.verifyInteraction();
             detail.verified = true;
+          }
+          if (step.observe) {
+            const options = step.observe === true ? {} : step.observe;
+            try {
+              api.verifyInteraction();
+              detail.observation = await execute({
+                action: 'snapshot', framePath: step.framePath, interactive: true, maxNodes: 25, ...options,
+              }, stepDeadline, api);
+            } catch (error) {
+              if (error instanceof BrowserRestriction) throw error;
+              detail.observationError = 'Could not read the page snapshot. Use snapshot to try the observation again.';
+            }
           }
         }
       } catch (error) {
@@ -1133,11 +1311,13 @@ export async function runSteps(steps, api) {
           failedStep: at[0],
           ...(path.length && { location: at }),
           action: step.action,
-          phase: error.restriction?.beforeDispatch ? 'pending' : phase,
+          phase,
           ...(error.restriction && { restriction: error.restriction }),
           elapsedMs: Date.now() - started,
           lastConfirmed: completed.filter((c) => c.verified !== false).at(-1)?.step ?? 0,
           error: error.message,
+          ...(error.details?.code && { code: error.details.code }),
+          ...(error.details && { details: error.details }),
           completed,
         };
       } finally {
@@ -1145,5 +1325,5 @@ export async function runSteps(steps, api) {
       }
     }
   }
-  return (await sequence(steps)) ?? { ok: true, completed };
+  return (await sequence(prepared)) ?? { ok: true, completed };
 }
