@@ -100,7 +100,9 @@ async function startManagedBrowser() {
     const runtime = { context, endpoint: await profileEndpoint(profile), clean };
     context.once('close', () => {
       if (managed === runtime) managed = undefined;
-      void clean().catch(error => process.stderr.write('Agent Browser profile cleanup: ' + error.message + '\n'));
+      // On normal shutdown the event can precede Chromium's last profile writes.
+      // stopManagedBrowser waits for context.close() before removing those files.
+      if (!closing) void clean().catch(error => process.stderr.write('Agent Browser profile cleanup: ' + error.message + '\n'));
     });
     managed = runtime;
     return runtime;

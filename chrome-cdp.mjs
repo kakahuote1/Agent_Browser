@@ -1,47 +1,95 @@
+import { get } from 'node:http';
+import { setTimeout as wait } from 'node:timers/promises';
 import { chromeEndpoint } from './chrome-runtime.mjs';
 const timeout = 8000;
 
-export async function debuggerEndpoint(timeoutMs = timeout, signal) {
-  signal?.throwIfAborted();
-  const endpoint = await chromeEndpoint();
-  let response;
-  try {
-    const deadline = AbortSignal.timeout(timeoutMs);
-    response = await fetch(endpoint + '/json/version', {
-      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-      redirect: 'error',
+// Discovery is local-only. A fresh loopback connection avoids stale keepalive
+// sockets and system HTTP proxies. Bound both response headers and body.
+function readJson(endpoint, path, signal) {
+  return new Promise((resolve, reject) => {
+    const request = get(endpoint + path, { agent: false, signal }, async response => {
+      try {
+        if (response.statusCode !== 200) {
+          response.destroy();
+          throw Object.assign(Error('DevTools HTTP ' + response.statusCode), {
+            permanent: response.statusCode >= 300 && response.statusCode < 400,
+          });
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of response) {
+          size += chunk.length;
+          if (size > 16 * 1024 * 1024) throw Error('DevTools response too large.');
+          chunks.push(chunk);
+        }
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch (error) {
+        reject(error);
+      }
     });
-  } catch (error) {
-    signal?.throwIfAborted();
-    throw new Error(
-      'Could not reach Chrome DevTools at ' + endpoint + '.',
-      { cause: error },
-    );
-  }
-  if (!response.ok) throw new Error('Could not reach dedicated Agent Chrome.');
-  const address = new URL((await response.json()).webSocketDebuggerUrl);
-  const expectedOrigin = 'ws:' + endpoint.slice('http:'.length);
-  if (
-    address.origin !== expectedOrigin ||
-    address.username ||
-    address.password ||
-    !address.pathname.startsWith('/devtools/browser/')
-  ) {
-    throw new Error('Unexpected Agent Chrome debugger endpoint.');
+    request.on('error', reject);
+  });
+}
+
+async function discover(endpoint, signal) {
+  const { webSocketDebuggerUrl } = await readJson(endpoint, '/json/version', signal);
+  if (!webSocketDebuggerUrl) throw Error('Chrome has not published its browser socket.');
+  const address = URL.parse(webSocketDebuggerUrl);
+  if (!address || address.origin !== 'ws:' + endpoint.slice('http:'.length) ||
+      address.username || address.password || !address.pathname.startsWith('/devtools/browser/')) {
+    throw Object.assign(Error('Unexpected Agent Chrome debugger endpoint.'), { permanent: true });
   }
   return address.href;
 }
 
-export async function readProtocol(signal) {
+// Only retry discovery, handshakes and the read-only version probe. A command
+// may already have run when its reply is lost, so never resubmit it here.
+async function retryConnection(open, timeoutMs, signal) {
   signal?.throwIfAborted();
   const endpoint = await chromeEndpoint();
-  const deadline = AbortSignal.timeout(timeout);
-  const response = await fetch(endpoint + '/json/protocol', {
-    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-    redirect: 'error',
+  const until = Date.now() + timeoutMs;
+  let cause;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await wait(Math.min(attempt * 120, Math.max(0, until - Date.now())), undefined, { signal });
+    signal?.throwIfAborted();
+    const remaining = until - Date.now();
+    if (remaining <= 0) break;
+    const deadline = AbortSignal.timeout(Math.ceil(remaining / (3 - attempt)));
+    const attemptSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    try {
+      return await open(endpoint, attemptSignal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error.permanent) throw error;
+      cause = error;
+    }
+  }
+  throw Object.assign(Error('Chrome DevTools is not responding at ' + endpoint +
+    '. Check the dedicated Chrome debugging port and retry. The browser may still be open.', { cause }), {
+    code: 'CHROME_UNREACHABLE',
   });
-  if (!response.ok) throw new Error('Agent Chrome could not provide its CDP protocol.');
-  return response.json();
+}
+
+export function debuggerEndpoint(timeoutMs = timeout, signal) {
+  return retryConnection(discover, timeoutMs, signal);
+}
+
+export function readProtocol(signal) {
+  return retryConnection((endpoint, attempt) => readJson(endpoint, '/json/protocol', attempt), timeout, signal);
+}
+
+export function connectChrome(onEvent, signal, timeoutMs = timeout) {
+  return retryConnection(async (endpoint, attempt) => {
+    const identity = await discover(endpoint, attempt);
+    const active = await connectCdp(identity, onEvent, attempt);
+    try {
+      await active.send('Browser.getVersion', {}, undefined, timeoutMs, attempt);
+      return active;
+    } catch (error) {
+      active.socket.close();
+      throw error;
+    }
+  }, timeoutMs, signal);
 }
 
 export async function connectCdp(identity, onEvent, signal) {
@@ -101,6 +149,17 @@ class CdpConnection {
 
   get connected() {
     return this.socket.readyState === WebSocket.OPEN;
+  }
+
+  async responsive(signal) {
+    if (!this.connected) return false;
+    try {
+      await this.send('Browser.getVersion', {}, undefined, 1500, signal);
+      return true;
+    } catch {
+      signal?.throwIfAborted();
+      return false;
+    }
   }
 
   async send(method, params = {}, sessionId, requestTimeout = timeout, signal) {

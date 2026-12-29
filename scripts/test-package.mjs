@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -25,7 +25,13 @@ try {
   if (installed.error) throw installed.error;
   assert.equal(installed.status, 0, 'The tarball must install into an empty prefix.');
 
-  const entry = join(stage, 'node_modules', manifest.name, manifest.bin['agent-browser-mcp']);
+  const installedRoot = join(stage, 'node_modules', manifest.name);
+  const modules = (await readdir(repo)).filter(name => name.endsWith('.mjs'));
+  for (const name of [...modules, manifest.bin['agent-browser-mcp'], 'README.md', 'playwright-desktop.py']) {
+    const expected = await readFile(join(repo, name));
+    assert.ok(expected.equals(await readFile(join(installedRoot, name))), 'Stale package file: ' + name);
+  }
+  const entry = join(installedRoot, manifest.bin['agent-browser-mcp']);
   const scratch = join(stage, 'browser');
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -58,7 +64,7 @@ try {
   const { tabId } = await call('tabs', {
     arguments: {
       action: 'open',
-      url: 'data:text/html,' + encodeURIComponent('<!doctype html><title>Package smoke</title><h1>Portable</h1>'),
+      url: 'data:text/html,' + encodeURIComponent('<!doctype html><title>Package smoke</title><h1>Portable</h1><p>Outside</p>'),
     },
   });
   const update = await call('cdp', {
@@ -66,8 +72,42 @@ try {
     arguments: { method: 'Runtime.evaluate', params: { expression: 'document.title', returnByValue: true } },
   });
   assert.equal(update.result.value, 'Package smoke');
+  const scoped = await call('extract', { tabId, arguments: { selector: 'h1', mode: 'text' } });
+  assert.equal(scoped.completed[0].result.text, 'Portable');
   const browser = await call('cdp', { variant: 'browser', arguments: { method: 'Browser.getVersion' } });
   assert.match(browser.userAgent, /HeadlessChrome/);
+  // Attach only to the temporary headless browser started by the installed package.
+  const { chrome } = await call('doctor');
+  assert.equal(chrome.mode, 'managed');
+  assert.equal(chrome.headless, true);
+  assert.match(chrome.endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
+  const peer = new Client({ name: 'installed-attach-check', version: '1' });
+  try {
+    await peer.connect(new StdioClientTransport({
+      command: process.execPath, args: [entry], cwd: stage, stderr: 'pipe',
+      env: { ...browserTestEnv(), AGENT_BROWSER_CDP_URL: chrome.endpoint, AGENT_BROWSER_STAGING: scratch },
+    }));
+    const attached = (operation, args, tabId, variant) => peer.callTool({
+      name: 'agent_browser_action', arguments: { operation, tabId, variant, arguments: args },
+    });
+    const opened = await attached('tabs', { action: 'open', url: 'about:blank' });
+    assert.equal(opened.isError, undefined, opened.content[0].text);
+    const owned = JSON.parse(opened.content[0].text).tabId;
+    const info = await attached('cdp', { method: 'Target.getTargetInfo' }, owned);
+    const { targetId } = JSON.parse(info.content[0].text).targetInfo;
+    const win = await call('cdp', {
+      variant: 'browser', arguments: { method: 'Browser.getWindowForTarget', params: { targetId } },
+    });
+    assert.equal(win.bounds.windowState, 'minimized');
+    const blocked = await attached('cdp', { method: 'Browser.close' }, undefined, 'browser');
+    assert.equal(blocked.structuredContent?.code, 'CHROME_LIFECYCLE_PROTECTED');
+    assert.equal((await attached('tabs', { action: 'close' }, owned)).isError, undefined);
+  } finally {
+    await peer.close();
+  }
+  assert.equal((await call('cdp', {
+    tabId, arguments: { method: 'Runtime.evaluate', params: { expression: 'document.title', returnByValue: true } },
+  })).result.value, 'Package smoke');
   await call('tabs', { tabId, arguments: { action: 'close' } });
   await client.close();
   assert.deepEqual(await readdir(scratch), [], 'The managed browser profile must be removed on shutdown.');

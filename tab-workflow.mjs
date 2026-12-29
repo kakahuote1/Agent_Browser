@@ -19,16 +19,7 @@ function validateTree(steps, depth = 0, path = '/steps') {
     if (step.elseSteps?.length) validateTree(step.elseSteps, depth + 1, `${path}/${index}/elseSteps`);
   }
 }
-function remainder(steps, path) {
-  const [index, branch, ...rest] = path;
-  if (!branch) return steps.slice(index);
-  const parent = steps[index - 1],
-    sub = branch === 'else' ? parent.elseSteps : parent.steps;
-  const tail = remainder(sub, rest);
-  if (parent.action === 'repeat' && branch < parent.count)
-    tail.push({ ...parent, count: parent.count - branch });
-  return tail.concat(steps.slice(index));
-}
+const observations = new Set(['snapshot', 'find', 'extract', 'wait', 'assert', 'screenshot', 'screenshot_diff']);
 
 export async function runTabWorkflow(
   { connection, withCaptureSurface, load, openTab, validatedUrl, downloads, enforce },
@@ -37,6 +28,7 @@ export async function runTabWorkflow(
   signal,
   failureScreenshot,
   diagnostics = false,
+  { device, resume, guardFrame } = {},
 ) {
   validateTree(steps);
   const checkSteps = (items) => {
@@ -52,8 +44,8 @@ export async function runTabWorkflow(
     validateFilePath(failureScreenshot);
     enforce(tab.id, 'screenshot');
   }
-  if (steps.some((step) => !['snapshot', 'find', 'extract', 'wait', 'assert'].includes(step.action)))
-    tab.resume = undefined;
+  let cursor;
+  let verificationFrame;
 
   const sendTo = (sessionId) => (method, params, requestTimeout) => {
     signal?.throwIfAborted();
@@ -78,9 +70,10 @@ export async function runTabWorkflow(
         sendTo(id)('Page.setInterceptFileChooserDialog', { enabled: true }),
       ),
     );
+    const pathFor = ref => ref && [...tab.frameStates.values()]
+      .find(({ state }) => state.refs.has(ref) || state.candidateRefs?.has(ref))?.path;
     const frame = async (path, ref, scroll = true) => {
-      if (!path && ref) path = [...tab.frameStates.values()]
-        .find(({ state }) => state.refs.has(ref) || state.candidateRefs?.has(ref))?.path;
+      path ??= pathFor(ref);
       const generation = tab.snapshotGeneration;
       const scope = await selectFrame(
         send,
@@ -88,6 +81,13 @@ export async function runTabWorkflow(
         (id) => (tab.frameSessions.has(id) ? sendTo(tab.frameSessions.get(id)) : undefined),
         scroll,
       );
+      if (guardFrame?.id && scope.frameId !== guardFrame.id)
+        throw Error('The original verification frame is no longer available.');
+      if (verificationFrame && (path?.length ?? 0) === verificationFrame.path.length &&
+          verificationFrame.path.every((selector, index) => selector === path[index])) {
+        verificationFrame.id ??= scope.frameId;
+        if (verificationFrame.id !== scope.frameId) throw Error('The verification frame changed.');
+      }
       scope.updateSnapshot = (data, since) => {
         if (generation !== tab.snapshotGeneration) throw Error('Document changed during snapshot.');
         const { state, result } = updateSnapshot(
@@ -121,6 +121,32 @@ export async function runTabWorkflow(
       return scope;
     };
     const api = {
+      // In an unfocused background tab Chrome defers focus handlers until
+      // Input.insertText. Run those handlers before checking the destination.
+      // This only emulates DOM focus and never activates the tab or its window.
+      async withInputFocus(run) {
+        const method = 'Emulation.setFocusEmulationEnabled';
+        const previous = tab.overrides?.get(method);
+        if (previous?.enabled) return run();
+        await send(method, { enabled: true });
+        try {
+          return await run();
+        } finally {
+          await connection.send(method, previous ?? { enabled: false }, tab.sessionId);
+        }
+      },
+      onPrepared() {
+        if (resume && tab.resume !== resume) throw Error('Continuation expired before execution.');
+        if (resume || steps.some(step => !observations.has(step.action))) tab.resume = undefined;
+      },
+      startStep(step) {
+        const ref = step.expect?.locators?.find(l => l.ref)?.ref;
+        const path = step.framePath ?? pathFor(ref) ?? [];
+        verificationFrame = { path };
+      },
+      interrupted(position) {
+        cursor = { ...position, frame: verificationFrame };
+      },
       frame,
       frameSnapshot: (step) => snapshotFrames(frame, step),
       overlays,
@@ -148,6 +174,7 @@ export async function runTabWorkflow(
         }
         return release;
       },
+      beginDispatch: () => tab.responseWatch?.reset(),
       awaitResponse: (_filter, deadline) => tab.responseWatch.wait(deadline, signal),
       validateUrl: validatedUrl,
       send: (method, params, limit) =>
@@ -159,8 +186,8 @@ export async function runTabWorkflow(
         if (tab.dialog) throw new BrowserRestriction('workflow.prompt');
         if (tab.requestedFilePicker) throw new BrowserRestriction('workflow.file_picker');
       },
-      navigate: (address) => load(tab, 'Page.navigate', { url: validatedUrl(address) }),
-      reload: () => load(tab, 'Page.reload', {}),
+      navigate: (address, deadline) => load(tab, 'Page.navigate', { url: validatedUrl(address) }, deadline, signal),
+      reload: (deadline) => load(tab, 'Page.reload', {}, deadline, signal),
       canDownload: Boolean(tab.contextId),
       async trackDownload(run) {
         tab.downloadProgress = { state: 'running', receivedBytes: 0 };
@@ -180,8 +207,8 @@ export async function runTabWorkflow(
           tab.downloadProgress.receivedBytes = bytes;
         }),
     };
-    const outcome = await runSteps(steps, api);
-    if (outcome.ok && tab.record) {
+    const outcome = await runSteps(steps, api, resume?.cursor);
+    if (outcome.ok && tab.record && !guardFrame && !resume) {
       if (tab.record.length + steps.length <= 30) tab.record.push(...structuredClone(steps));
       else tab.recordOverflow = true;
     }
@@ -192,9 +219,9 @@ export async function runTabWorkflow(
         if (snap.ok) outcome.evidence.screenshot = failureScreenshot;
         else outcome.evidence.captureError = snap.error;
       }
-      if (outcome.phase === 'dispatched' || outcome.phase === 'dispatch-attempted') {
+      if (cursor) {
         const token = randomUUID();
-        tab.resume = { token, steps: remainder(steps, outcome.location ?? [outcome.failedStep]) };
+        tab.resume = { token, steps, cursor, device, diagnostics };
         outcome.resumeToken = token;
       }
     }

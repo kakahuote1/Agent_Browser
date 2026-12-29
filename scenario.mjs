@@ -1,4 +1,6 @@
 import { BrowserRestriction } from './browser-restrictions.mjs';
+import { ArgumentError } from './spec.mjs';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, writeFile, readFile } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,6 +13,10 @@ function http(value) {
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password)
     throw Error('Use an HTTP(S) test URL without credentials.');
   return url;
+}
+function validateCheck(condition, field) {
+  if (condition?.state === 'hidden' && condition.contains !== undefined)
+    throw new ArgumentError('Cannot verify text on a hidden or absent element.', { field: field + '/contains' });
 }
 export function validateScenario(s) {
   if (s.serviceWorkers === 'allow' && (s.origins || s.rules?.length || s.device?.network === 'slow')) {
@@ -35,7 +41,9 @@ export function validateScenario(s) {
     !s.outputDirectory
   )
     throw Error('Visual artifacts require outputDirectory.');
-  for (const step of s.steps ?? []) {
+  for (const [i, condition] of (s.checks ?? []).entries()) validateCheck(condition, '/scenario/checks/' + i);
+  for (const [i, step] of (s.steps ?? []).entries()) {
+    validateCheck(step.condition, '/scenario/steps/' + i + '/condition');
     if (s.actions && !s.actions.includes(step.action))
       throw new BrowserRestriction('scenario.scope', { setting: 'actions', action: step.action });
     if (!['keyframe', 'offline', 'online'].includes(step.action) && !step.selector)
@@ -47,6 +55,76 @@ export function validateScenario(s) {
 import { deviceSettings } from './devices.mjs';
 function scopeLocator(page, step) {
   return (step.frame ? page.frameLocator(step.frame) : page).locator(step.selector);
+}
+// A locator may spend seconds waiting for actionability. Its invocation is not
+// the point at which the page actually receives the input.
+const inputEvents = {
+  click: ['pointerdown'],
+  doubleclick: ['pointerdown'],
+  rightclick: ['pointerdown'],
+  popup: ['pointerdown'],
+  check: ['pointerdown'],
+  press: ['keydown'],
+  fill: ['beforeinput', 'input'],
+};
+const pageMarkers = new WeakMap();
+async function responseGuard(page, locator, step) {
+  const events = inputEvents[step.action];
+  const requests = new WeakMap();
+  const marker = Promise.withResolvers();
+  let dispatched = !events;
+  let channel;
+  if (events) {
+    channel = pageMarkers.get(page);
+    if (!channel) {
+      channel = { name: '__agentInput_' + randomUUID().replaceAll('-', '') };
+      await page.exposeBinding(channel.name, (_, id, time) => channel.notify?.(id, time));
+      pageMarkers.set(page, channel);
+    }
+    const id = randomUUID();
+    await locator.evaluate((element, { name, id, events }) => {
+      const view = element.ownerDocument.defaultView;
+      const mark = (event) => {
+        if (!event.composedPath().includes(element)) return;
+        for (const type of events) view.removeEventListener(type, mark, true);
+        void view[name](id, Date.now()).catch(() => {});
+      };
+      for (const type of events) view.addEventListener(type, mark, true);
+    }, { name: channel.name, id, events });
+    channel.notify = (token, time) => {
+      if (id !== token || dispatched) return;
+      dispatched = true;
+      marker.resolve(time);
+    };
+  } else marker.resolve(0);
+  const record = (request) => requests.set(request, dispatched);
+  page.on('request', record);
+  return {
+    async match(response) {
+      const url = new URL(response.url());
+      const f = step.response;
+      const request = response.request();
+      if (url.pathname !== f.path || (f.origin && url.origin !== f.origin) ||
+          (f.status && response.status() !== f.status) || (f.method && request.method() !== f.method))
+        return false;
+      // Match by request identity, including the start of a redirect chain.
+      // Request timings become available on response. A binding can arrive
+      // after a very fast request, so also compare the browser's wall clocks.
+      const time = await marker.promise;
+      if (time === undefined) return false;
+      for (let r = request; r; r = r.redirectedFrom()) {
+        if (!requests.has(r)) return false;
+        const start = r.timing().startTime;
+        if (requests.get(r) ? start > 0 && start < time : !(start > time)) return false;
+      }
+      return true;
+    },
+    close() {
+      page.off('request', record);
+      if (channel) channel.notify = undefined;
+      marker.resolve();
+    },
+  };
 }
 async function check(page, condition) {
   const target = scopeLocator(page, condition);
@@ -131,7 +209,8 @@ async function runUrl(browser, name, s, url, variant, out) {
     serviceWorkers: s.serviceWorkers ?? 'block',
   });
   const start = Date.now(),
-    checks = [],
+    // Preserve every planned index on early exits, including for cross-engine comparisons.
+    checks = (s.checks ?? []).map((_, i) => ({ index: i + 1, passed: null, notRun: true })),
     timeline = [],
     failures = [],
     messages = [],
@@ -207,20 +286,6 @@ async function runUrl(browser, name, s, url, variant, out) {
       currentStep = index + 1;
       dispatched = false;
       const locator = step.selector && scopeLocator(page, step);
-      const match = (r) => {
-        const u = new URL(r.url());
-        const f = step.response;
-        return (
-          u.pathname === f.path &&
-          (!f.origin || u.origin === f.origin) &&
-          (!f.status || r.status() === f.status) &&
-          (!f.method || r.request().method() === f.method)
-        );
-      };
-      const signals = [];
-      if (step.response) signals.push(page.waitForResponse(match, { timeout: 3500 }));
-      const popup = step.action === 'popup' && page.waitForEvent('popup', { timeout: 3500 });
-      if (popup) signals.push(popup);
       const action = async () => {
         switch (step.action) {
           case 'popup':
@@ -257,7 +322,17 @@ async function runUrl(browser, name, s, url, variant, out) {
             break;
         }
       };
-      await Promise.all([...signals, action()]);
+      const guard = step.response && await responseGuard(page, locator, step);
+      let popup;
+      try {
+        const signals = [];
+        if (guard) signals.push(page.waitForResponse(guard.match, { timeout: 3500 }));
+        popup = step.action === 'popup' && page.waitForEvent('popup', { timeout: 3500 });
+        if (popup) signals.push(popup);
+        await Promise.all([...signals, action()]);
+      } finally {
+        guard?.close();
+      }
       if (popup) {
         page = await popup;
         await page.waitForLoadState('domcontentloaded');
@@ -268,9 +343,9 @@ async function runUrl(browser, name, s, url, variant, out) {
     for (const [i, c] of (s.checks ?? []).entries()) {
       try {
         await check(page, c);
-        checks.push({ index: i + 1, passed: true });
+        checks[i] = { index: i + 1, passed: true };
       } catch {
-        checks.push({ index: i + 1, passed: false });
+        checks[i] = { index: i + 1, passed: false };
       }
     }
     if (s.waitMs) await delay(s.waitMs);

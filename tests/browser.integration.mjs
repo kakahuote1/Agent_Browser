@@ -46,11 +46,12 @@ test('full browser CDP attaches to an independently opened background target and
   }));
 
   assert.match((await send('Browser.getVersion')).product, /Chrome/);
-  const { targetId } = await send('Target.createTarget', {
-    url: 'about:blank',
-    background: true,
-    focus: false,
-  });
+  // On a shared endpoint keep the independent fixture owned by a second MCP client.
+  const peer = process.env.AGENT_BROWSER_CDP_URL ? await connect(t) : undefined;
+  const fixture = peer && JSON.parse(await peer('tabs', { arguments: { action: 'open', url: 'about:blank' } }));
+  const { targetId } = peer
+    ? JSON.parse(await peer('cdp', { tabId: fixture.tabId, arguments: { method: 'Target.getTargetInfo' } })).targetInfo
+    : await send('Target.createTarget', { url: 'about:blank', background: true, focus: false });
   try {
     const managedTabs = JSON.parse(await action('tabs', { arguments: { action: 'list' } }));
     assert.deepEqual(managedTabs.tabs, []);
@@ -101,7 +102,8 @@ test('full browser CDP attaches to an independently opened background target and
     await assert.rejects(send('Runtime.enable', {}, sessionId), /session expired/);
     assert.equal((await send('Target.getTargetInfo', { targetId })).targetInfo.targetId, targetId);
   } finally {
-    await send('Target.closeTarget', { targetId });
+    if (peer) await peer('tabs', { tabId: fixture.tabId, arguments: { action: 'close' } });
+    else await send('Target.closeTarget', { targetId });
   }
 });
 
@@ -141,7 +143,9 @@ test('task tab CDP discovers and runs formerly restricted methods without approv
       variant: 'protocol',
       arguments: { blockedOnly: true },
     }));
-    assert.equal(blocked.total, 0);
+    if (process.env.AGENT_BROWSER_CDP_URL)
+      assert.ok(blocked.commands.some(c => c.method === 'Browser.close' && c.blocked));
+    else assert.equal(blocked.total, 0);
     assert.equal(JSON.parse(await evaluate()).result.value, 1);
     assert.equal(JSON.parse(await evaluate()).result.value, 2);
     await assert.rejects(

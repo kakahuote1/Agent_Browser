@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { Downloads } from './downloads.mjs';
 import { BrowserRestriction } from './browser-restrictions.mjs';
-import { connectCdp, debuggerEndpoint } from './chrome-cdp.mjs';
+import { connectChrome } from './chrome-cdp.mjs';
 import { browserMode, managedBrowserAvailable, scratchRoot } from './chrome-runtime.mjs';
+import { TaskWindow, checkCommand } from './task-window.mjs';
 import { runTabWorkflow } from './tab-workflow.mjs';
 import { NetworkLog } from './network-log.mjs';
 import { normalizeLocatorFields } from './workflow.mjs';
@@ -21,6 +22,7 @@ export { chromeTools } from './chrome-schema.mjs';
 
 const tabs = new Map();
 const sessions = new Map();
+const taskWindow = browserMode().mode === 'attach' ? new TaskWindow() : undefined;
 let connection;
 
 function invalidateSnapshot(tab) {
@@ -78,7 +80,12 @@ function onEvent({ method, params, sessionId }) {
         .catch(() => {});
     }
   }
-  if (method === 'Page.loadEventFired' && sessionId === tab.sessionId) tab.finishLoad?.();
+  if (sessionId === tab.sessionId) {
+    if (method === 'Page.frameNavigated' && !params.frame.parentId)
+      tab.onCommit?.(params.frame.loaderId);
+    if (method === 'Page.lifecycleEvent' && params.name === 'load')
+      tab.onLoad?.(params.loaderId);
+  }
   if (method === 'Page.javascriptDialogOpening') {
     tab.dialog = true;
     tab.finishLoad?.(new BrowserRestriction('workflow.prompt'));
@@ -140,20 +147,21 @@ async function stopNetwork(tab, mainAlreadyDisabled = false) {
   return status;
 }
 
-async function connect() {
-  if (connection?.connected) return;
-  const identity = await debuggerEndpoint();
+async function connect(signal) {
+  if (await connection?.responsive(signal)) return;
+  connection?.socket.close();
+  const next = await connectChrome(onEvent, signal);
+  connection = next;
   sessions.clear();
   for (const tab of [...tabs.values()]) {
     invalidateSnapshot(tab);
     tab.suspended = true;
     tab.frameSessions.clear();
-    if (tab.browserIdentity !== identity || tab.contextId) {
+    if (tab.browserIdentity !== next.identity || tab.contextId) {
       if (tab.downloadDirectory) await downloads.cleanup(tab.downloadDirectory);
       discardTab(tab);
     }
   }
-  connection = await connectCdp(identity, onEvent);
 }
 
 async function cleanDisconnectedDownloads() {
@@ -177,33 +185,64 @@ function discardTab(tab) {
   tab.finishLoad?.(new Error('The owned tab was closed or detached.'));
 }
 
-async function load(tab, method, params) {
-  let timer;
-  const loaded = new Promise((resolve, reject) => {
-    tab.finishLoad = (error) => (error ? reject(error) : resolve());
-    timer = setTimeout(() => reject(new Error('The page did not finish loading.')), timeout);
+async function load(tab, method, params, deadline = Date.now() + timeout, signal) {
+  const budget = Math.min(timeout, deadline - Date.now());
+  const expired = () => Object.assign(new Error('The page did not finish loading.'), {
+    details: { code: 'TIMEOUT' },
   });
+  signal?.throwIfAborted();
+  if (budget <= 0) throw expired();
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const timer = setTimeout(() => reject(expired()), budget);
+  const aborted = () => reject(signal.reason);
+  signal?.addEventListener('abort', aborted, { once: true });
+  // A late load event from an earlier navigation must not satisfy a new wait.
+  // Both the commit and the lifecycle event can precede the command reply.
+  const loaded = new Set();
+  let expected;
+  const expect = id => {
+    expected = id;
+    if (loaded.has(id)) resolve();
+  };
+  tab.finishLoad = reject;
+  if (method === 'Page.reload') tab.onCommit = expect;
+  tab.onLoad = id => {
+    if (id === expected) resolve();
+    else if (id) loaded.add(id);
+  };
   try {
-    const change = connection.send(method, params, tab.sessionId).then((result) => {
+    const change = connection.send(method, params, tab.sessionId, budget, signal).then(result => {
       if (result.errorText) throw new Error(result.errorText);
       if (result.isDownload) throw new Error('The URL started a download instead of opening a page.');
-      if (method === 'Page.navigate' && !result.loaderId) tab.finishLoad();
+      if (method === 'Page.navigate') {
+        if (result.loaderId) expect(result.loaderId);
+        else resolve();
+      }
     });
-    await Promise.all([change, loaded]);
+    await Promise.all([change, promise]);
     return { loaded: true };
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', aborted);
     delete tab.finishLoad;
+    delete tab.onCommit;
+    delete tab.onLoad;
   }
 }
 
-async function openTab({ url: value, name, policy, disposable = false }) {
+async function cleanupWindow() {
+  if (taskWindow && ![...tabs.values()].some(t => !t.contextId))
+    await taskWindow.cleanup(connection).catch(() => {});
+}
+
+async function openTab({ url: value, name, policy, disposable = false }, signal) {
   const pageUrl = validatedUrl(value);
-  await connect();
+  await connect(signal);
   if (tabs.size >= 64) throw Error('Owned tab limit reached.');
   if (name && [...tabs.values()].some((t) => t.name === name))
     throw Error('This task already owns a tab with that name.');
   let targetId;
+  let windowId;
   let contextId;
   let downloadDirectory;
   let tab;
@@ -214,12 +253,16 @@ async function openTab({ url: value, name, policy, disposable = false }) {
       }));
       downloadDirectory = await downloads.configure(connection, contextId);
     }
-    ({ targetId } = await connection.send('Target.createTarget', {
-      url: 'about:blank',
-      background: true,
-      focus: false,
-      ...(contextId && { browserContextId: contextId, hidden: true }),
-    }));
+    if (taskWindow && !contextId) {
+      ({ targetId, windowId } = await taskWindow.open(connection));
+    } else {
+      ({ targetId } = await connection.send('Target.createTarget', {
+        url: 'about:blank',
+        background: true,
+        focus: false,
+        ...(contextId && { browserContextId: contextId, hidden: true }),
+      }));
+    }
     const { sessionId } = await connection.send('Target.attachToTarget', { targetId, flatten: true });
     tab = {
       id: randomUUID(),
@@ -229,6 +272,7 @@ async function openTab({ url: value, name, policy, disposable = false }) {
       frameStates: new Map(),
       issues: [],
       targetId,
+      windowId,
       sessionId,
       contextId,
       downloadDirectory,
@@ -239,6 +283,7 @@ async function openTab({ url: value, name, policy, disposable = false }) {
     tabs.set(tab.id, tab);
     sessions.set(sessionId, tab);
     await connection.send('Page.enable', {}, sessionId);
+    await connection.send('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId);
     await attachFrames(sessionId);
     if (contextId) {
       // The protocol-only target has no window to supply a render size.
@@ -253,7 +298,7 @@ async function openTab({ url: value, name, policy, disposable = false }) {
         sessionId,
       );
     }
-    if (pageUrl !== 'about:blank') await load(tab, 'Page.navigate', { url: pageUrl });
+    if (windowId !== undefined || pageUrl !== 'about:blank') await load(tab, 'Page.navigate', { url: pageUrl });
     return { tabId: tab.id, ...(name && { name }), disposable: Boolean(contextId), background: true };
   } catch (error) {
     if (!tab?.dialog || contextId) {
@@ -261,9 +306,11 @@ async function openTab({ url: value, name, policy, disposable = false }) {
         await connection
           .send('Target.disposeBrowserContext', { browserContextId: contextId })
           .catch(() => {});
+      else if (targetId && taskWindow) await taskWindow.close(connection, targetId, windowId).catch(() => {});
       else if (targetId) await connection.send('Target.closeTarget', { targetId }).catch(() => {});
       if (downloadDirectory) await downloads.cleanup(downloadDirectory);
       if (tab) discardTab(tab);
+      await cleanupWindow();
       throw error;
     }
     throw new Error('A browser dialog requires user interaction on owned tab ' + tab.id + '.');
@@ -271,13 +318,17 @@ async function openTab({ url: value, name, policy, disposable = false }) {
 }
 
 async function closeTab(tab) {
+  if (tab.browserIdentity !== connection.identity) throw Error('The original browser expired.');
   if (tab.contextId) {
     await connection.send('Target.disposeBrowserContext', { browserContextId: tab.contextId });
+  } else if (taskWindow) {
+    await taskWindow.close(connection, tab.targetId, tab.windowId);
   } else {
     const result = await connection.send('Target.closeTarget', { targetId: tab.targetId });
     if (!result.success) throw new Error('Chrome could not close the owned tab.');
   }
   discardTab(tab);
+  await cleanupWindow();
   if (tab.downloadDirectory) await downloads.cleanup(tab.downloadDirectory);
   return { closed: true };
 }
@@ -299,12 +350,17 @@ export async function withCaptureSurface(tabId, capture) {
   }
 }
 
-async function recover(tab) {
-  await connect();
+async function recover(tab, signal) {
+  await connect(signal);
   if (!tabs.has(tab.id) || tab.browserIdentity !== connection.identity)
     throw Error('The original browser or target expired.');
   if (sessions.has(tab.sessionId)) return { tabId: tab.id, reconnected: false };
-  const { targetInfo } = await connection.send('Target.getTargetInfo', { targetId: tab.targetId });
+  const { targetInfo } = await connection.send('Target.getTargetInfo', { targetId: tab.targetId })
+    .catch(error => {
+      if (!/No target|not found/i.test(error.message)) throw error;
+      discardTab(tab);
+      throw Error('The original owned tab expired.');
+    });
   if (targetInfo.type !== 'page' || targetInfo.targetId !== tab.targetId || tab.contextId)
     throw Error('The owned target cannot be recovered.');
   const { sessionId } = await connection.send('Target.attachToTarget', {
@@ -312,15 +368,34 @@ async function recover(tab) {
     flatten: true,
   });
   tab.sessionId = sessionId;
-  tab.suspended = false;
   sessions.set(sessionId, tab);
   invalidateSnapshot(tab);
   tab.manualNetwork = false;
   tab.networkLog?.stop();
   tab.responseWatch = undefined;
-  await connection.send('Page.enable', {}, sessionId);
-  await attachFrames(sessionId);
+  tab.overrides?.clear();
+  try {
+    await connection.send('Page.enable', {}, sessionId);
+    await connection.send('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId);
+    await attachFrames(sessionId);
+    tab.suspended = false;
+    tab.released = false;
+  } catch (error) {
+    sessions.delete(sessionId);
+    for (const id of tab.frameSessions.values()) sessions.delete(id);
+    tab.frameSessions.clear();
+    await connection.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    throw error;
+  }
   return { tabId: tab.id, reconnected: true, refreshSnapshot: true };
+}
+
+async function ensureTab(tabId, signal, allowReleased = false) {
+  const tab = tabs.get(tabId);
+  if (!tab) throw Error('Use the tabId returned by the tabs/open operation in this session.');
+  if (tab.released && !allowReleased) throw Error('Use tabs/recover with this released tabId first.');
+  await recover(tab, signal);
+  return tab;
 }
 export function enforce(tabId, action) {
   const tab = tabs.get(tabId);
@@ -353,7 +428,7 @@ export function boundResult(tabId, value) {
     hint: 'Narrow the selector, fields or limit.',
   };
 }
-function runWorkflow(tab, steps, signal, failureScreenshot, diagnostics) {
+function runWorkflow(tab, steps, signal, failureScreenshot, diagnostics, context) {
   return runTabWorkflow(
     { connection, withCaptureSurface, load, openTab, validatedUrl, downloads, enforce },
     tab,
@@ -361,6 +436,7 @@ function runWorkflow(tab, steps, signal, failureScreenshot, diagnostics) {
     signal,
     failureScreenshot,
     diagnostics,
+    context,
   );
 }
 
@@ -386,7 +462,10 @@ export async function runChrome(name, args, signal) {
     const status = await runDoctor(async () => {
       const config = browserMode();
       if (config.mode === 'attach' || config.endpoint || args.deep) {
-        await debuggerEndpoint(1500, signal);
+        if (!await connection?.responsive(signal)) {
+          const probe = await connectChrome(() => {}, signal, 3500);
+          probe.socket.close();
+        }
         return { ...browserMode(), available: true, running: true };
       }
       const available = await managedBrowserAvailable();
@@ -420,6 +499,7 @@ export async function runChrome(name, args, signal) {
   if (name === 'read_rows') {
     const unique = [...new Set(args.tabIds)];
     for (const id of unique) {
+      await ensureTab(id, signal);
       ownedTarget(id);
       enforce(id, 'extract');
     }
@@ -434,7 +514,7 @@ export async function runChrome(name, args, signal) {
     return { ok: rows.every((r) => r.ok), source: 'webpage', tabs: rows };
   }
   if (name === 'open_tab') {
-    const opened = await openTab(args);
+    const opened = await openTab(args, signal);
     const tab = tabs.get(opened.tabId);
     const result = await withObservation(tab, opened, args.observe, signal);
     if (signal?.aborted) {
@@ -453,14 +533,15 @@ export async function runChrome(name, args, signal) {
       })),
     };
   }
-  const tab = tabs.get(args.tabId);
-  if (name === 'recover_tab' && tab) return recover(tab);
-  if (name === 'close_tab' && tab?.suspended) {
-    await recover(tab);
-    return closeTab(tab);
+  // Progress is deliberately readable while a download is running outside
+  // the queue. It must never replace that workflow's connection.
+  if (name === 'download_progress') {
+    const tab = tabs.get(args.tabId);
+    if (!tab || tab.released) throw Error('Use an open tabId from this agent_browser connection.');
+    return tab.downloadProgress ?? { state: 'idle' };
   }
-  if (!tab || !connection?.connected || !sessions.has(tab.sessionId))
-    throw new Error('Use the tabId returned by the tabs/open operation in this session.');
+  if (name === 'recover_tab' && tabs.has(args.tabId)) return recover(tabs.get(args.tabId), signal);
+  const tab = await ensureTab(args.tabId, signal, name === 'close_tab');
   if (tab.dialog && name !== 'cdp_command' && !(name === 'close_tab' && tab.contextId))
     throw new BrowserRestriction('workflow.prompt');
 
@@ -485,10 +566,9 @@ export async function runChrome(name, args, signal) {
       for (const id of tab.frameSessions.values()) sessions.delete(id);
       tab.frameSessions.clear();
       invalidateSnapshot(tab);
+      tab.released = true;
       return { tabId: tab.id, connected: false };
     }
-    case 'download_progress':
-      return tab.downloadProgress ?? { state: 'idle' };
     case 'clipboard_write':
       if (args.scope === 'system') await systemClipboard('write', args.value);
       else tab.clipboard = args.value;
@@ -518,19 +598,24 @@ export async function runChrome(name, args, signal) {
       const guard = normalizeLocatorFields(args.guard, '/arguments/guard');
       if (!guard.locators && !guard.ready && !guard.urlIs && !guard.response)
         throw Error('Supply a verifiable postcondition.');
-      const verified = await runWorkflow(tab, [{ action: 'assert', ...guard }], signal);
-      if (!verified.ok) return { ...verified, resumeToken: args.token };
-      tab.resume = undefined;
-      const next = pending.steps.length
-        ? await runWorkflow(tab, pending.steps, signal)
-        : { ok: true, completed: [] };
-      return { ...next, recovered: true };
+      const { device, cursor, diagnostics } = pending;
+      const send = (method, params) => connection.send(method, params, tab.sessionId);
+      return withDevice(tab, device, send, async () => {
+        const verified = await runWorkflow(tab, [
+          { action: 'assert', ...guard, framePath: cursor.frame.path },
+        ], signal, undefined, false, { guardFrame: cursor.frame });
+        if (tab.resume !== pending) throw Error('Continuation expired during verification.');
+        if (!verified.ok) return { ...verified, resumeToken: args.token };
+        const next = await runWorkflow(tab, pending.steps, signal, undefined, diagnostics, { device, resume: pending });
+        return { ...next, recovered: true };
+      });
     }
     case 'navigate_tab':
       return withObservation(tab, await load(tab, 'Page.navigate', { url: validatedUrl(args.url) }), args.observe, signal);
     case 'reload_tab':
       return withObservation(tab, await load(tab, 'Page.reload', {}), args.observe, signal);
     case 'cdp_command': {
+      checkCommand(args.method);
       const params = args.params ?? {};
       // Keep the underlying view size intact so clearing the override also
       // restores an inactive tab without showing it.
@@ -583,13 +668,18 @@ export async function runChrome(name, args, signal) {
         tab,
         args.device,
         (method, params) => connection.send(method, params, tab.sessionId),
-        () => runWorkflow(tab, args.steps, signal, args.failureScreenshot, args.diagnostics),
+        () => runWorkflow(tab, args.steps, signal, args.failureScreenshot, args.diagnostics, { device: args.device }),
       );
     case 'close_tab':
       return closeTab(tab);
     default:
       throw new Error('Unknown tool.');
   }
+}
+
+export async function diagnosticTarget(tabId, signal, closing = false) {
+  await ensureTab(tabId, signal, closing);
+  return ownedTarget(tabId, closing);
 }
 
 export function ownedTarget(tabId, allowDialog = false) {
@@ -601,9 +691,19 @@ export function ownedTarget(tabId, allowDialog = false) {
 }
 
 export async function closeChrome() {
-  if (tabs.size && !connection?.connected) await connect().catch(() => {});
+  if (taskWindow && tabs.size && !connection?.connected) await connect().catch(() => {});
   if (connection?.connected) {
-    await Promise.allSettled([...tabs.values()].filter((tab) => !tab.dialog || tab.contextId).map(closeTab));
+    const owned = [...tabs.values()].filter(tab => !tab.dialog || tab.contextId);
+    if (taskWindow) {
+      // A close can race the target-destroyed event. Account for each close
+      // before deciding whether the next target is Chrome's last window.
+      for (const tab of owned) {
+        if (!tab.released) await closeTab(tab).catch(() => {});
+      }
+      await taskWindow.cleanup(connection).catch(() => {});
+    } else {
+      await Promise.allSettled(owned.map(closeTab));
+    }
     connection.socket.close();
   } else {
     await cleanDisconnectedDownloads();

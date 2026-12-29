@@ -51,7 +51,7 @@ const step = (name, variant) => own('step:' + name, variant);
 const dev = (name, variant) => own('dev:' + name, variant);
 const head = (name, variant) => ['edge:' + name, 'headless', variant];
 
-register('tabs', 'lifecycle', 'Open, list, select or close tabs.', [
+register('tabs', 'lifecycle', 'Manage task tabs. On attached Chrome, open and follow use a separate minimized task window. Close only by owned tabId.', [
   own('list_tabs', 'list'),
   own('open_tab', 'open'),
   own('close_tab', 'close'),
@@ -209,7 +209,7 @@ register('trace', 'diagnostics', 'Start, stop or analyze a performance trace.', 
 ]);
 register('lighthouse', 'diagnostics', 'Run a Lighthouse audit on the owned page.', [dev('lighthouse_audit')]);
 register('heap_snapshot', 'diagnostics', 'Save a JavaScript heap snapshot.', [dev('take_heapsnapshot')]);
-register('cdp', 'diagnostics', 'Run a tab-scoped or full browser DevTools Protocol command, or read browser CDP events.', [
+register('cdp', 'diagnostics', 'Run DevTools commands or read events. Attached Chrome protects browser and tab lifetimes. Use tabs/open, tabs/close and cdp/disconnect. See protocol with blockedOnly.', [
   own('cdp_command'),
   own('cdp_browser', 'browser'),
   own('cdp_events', 'events'),
@@ -449,6 +449,8 @@ export async function discover({
     if (examples) {
       item.examples = await examplesFor(row, variants);
       item.errors = ['INVALID_ARGUMENT', 'HANDLE_INVALID', 'TIMEOUT', 'POLICY_DENIED', 'OPERATION_FAILED'];
+      if (variants.some(v => v.session === 'chrome')) item.errors.push('CHROME_UNREACHABLE');
+      if (row.operation === 'cdp') item.errors.push('CHROME_LIFECYCLE_PROTECTED');
     }
     operations.push(item);
   }

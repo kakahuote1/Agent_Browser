@@ -1,4 +1,5 @@
-import { connectCdp, debuggerEndpoint } from './chrome-cdp.mjs';
+import { connectChrome } from './chrome-cdp.mjs';
+import { checkCommand } from './task-window.mjs';
 
 const maxEvents = 1024;
 const maxBytes = 4 * 1024 * 1024;
@@ -21,19 +22,22 @@ function captureEvent(message) {
   }
 }
 
-async function openConnection(signal) {
-  const identity = await debuggerEndpoint(undefined, signal);
-  return connectCdp(identity, captureEvent, signal);
-}
-
 export async function sendBrowserCommand({ method, params, sessionId, timeoutMs }, signal) {
   signal?.throwIfAborted();
-  if (connection?.connected) return connection.send(method, params, sessionId, timeoutMs, signal);
+  checkCommand(method);
+  const previous = connection;
+  if (previous?.connected) {
+    const alive = await previous.responsive(signal);
+    if (previous !== connection) throw Error('Chrome debug session expired. Reconnect to the target.');
+    if (alive) return previous.send(method, params, sessionId, timeoutMs, signal);
+    previous.socket.close();
+    connection = undefined;
+  }
   if (sessionId) throw new Error('Chrome debug session expired. Attach to the target again.');
   if (!opening) {
     const controller = new AbortController();
     const pending = { controller };
-    pending.promise = openConnection(controller.signal)
+    pending.promise = connectChrome(captureEvent, controller.signal)
       .then((active) => {
         if (controller.signal.aborted) {
           active.socket.close();

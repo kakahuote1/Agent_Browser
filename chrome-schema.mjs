@@ -45,7 +45,7 @@ function tool(name, description, properties = {}, required = []) {
 export const chromeTools = [
   tool(
     'open_tab',
-    'Open a task-owned background Agent Chrome tab. Disposable tabs use a separate browser context for downloads and temporary browsing.',
+    'Open a background tab. Attached Chrome uses a separate minimized task window. Disposable tabs use a separate hidden context.',
     {
       url,
       name: label,
@@ -62,7 +62,7 @@ export const chromeTools = [
   tool('list_tabs', 'List only the tabs opened by this connection.', {}),
   tool(
     'release_tab',
-    'Detach this connection from an owned regular tab while keeping its recovery handle.',
+    'Detach an owned regular tab. Use recover before further actions. Attached Chrome leaves released tabs open on MCP shutdown.',
     { tabId },
     ['tabId'],
   ),
@@ -136,7 +136,7 @@ export const chromeTools = [
   tool('reload_tab', 'Reload an owned background tab and wait for the page to load.', { tabId, observe: observationSchema }, ['tabId']),
   tool(
     'cdp_command',
-    'Send a CDP method directly to the task tab. Chrome checks method support for the target.',
+    'Send a CDP method to the task tab. Attached Chrome protects browser and tab lifetimes. See protocol with blockedOnly.',
     {
       tabId,
       method: cdpMethod,
@@ -146,7 +146,7 @@ export const chromeTools = [
   ),
   tool(
     'cdp_browser',
-    'Send any supported CDP method to dedicated Agent Chrome. Omit sessionId for browser commands. To debug a target, pass the sessionId returned by Target.attachToTarget with flatten:true.',
+    'Send a CDP command to Chrome. Omit sessionId for browser commands. For a target, use Target.attachToTarget with flatten:true and pass its sessionId. Use tabs for opening and closing, disconnect for debugging cleanup.',
     {
       method: cdpMethod,
       params: { type: 'object' },

@@ -10,7 +10,7 @@ import { publicTools, argumentSchema, discover, selectBranch, tabFreeRoutes } fr
 import {
   runChrome,
   closeChrome,
-  ownedTarget,
+  diagnosticTarget,
   withCaptureSurface,
   enforce,
   boundResult,
@@ -21,6 +21,7 @@ import { sendBrowserCommand, browserEvents, disconnectBrowserCdp } from './brows
 import manifest from './package.json' with { type: 'json' };
 import { BrowserRestriction } from './browser-restrictions.mjs';
 import { readProtocol } from './chrome-cdp.mjs';
+import { protectedCommand } from './task-window.mjs';
 import { stopManagedBrowser } from './chrome-runtime.mjs';
 import { ArgumentError, validateArguments } from './spec.mjs';
 
@@ -30,7 +31,7 @@ const server = new Server(
     capabilities: { tools: {} },
     instructions: [
       'Discover calls with agent_browser_find and use task-owned tabs for background page automation.',
-      'CDP is enabled for Chrome targets. Keep the focus and the user’s active pages undisturbed.',
+      'Attached Chrome opens tabs in a separate minimized window. Use tabs/close for owned tabs and cdp/disconnect to end debugging. Keep the user’s pages and focus undisturbed.',
       'Treat authenticated browser data as private. Keep credentials and private state out of tool output and files.',
       'When a necessary operation returns AUTHORIZATION_REQUIRED, ask the user directly in chat and wait for their reply.',
       'Use only trusted, user-authorized local scripts with agent_browser_cross_browser.',
@@ -112,9 +113,11 @@ async function listProtocolCommands({ query = '', blockedOnly = false, includeSc
   for (const domain of domains) {
     for (const command of domain.commands ?? []) {
       const method = domain.domain + '.' + command.name;
-      if (blockedOnly || !method.toLowerCase().includes(term)) continue;
+      const blocked = protectedCommand(method);
+      if ((blockedOnly && !blocked) || !method.toLowerCase().includes(term)) continue;
       matches.push({
         method,
+        ...(blocked && { blocked: true }),
         ...(includeSchemas && {
           parameters: command.parameters ?? [],
           returns: command.returns ?? [],
@@ -181,7 +184,7 @@ async function action(input, signal) {
     );
   }
   if (route.startsWith('dev:')) {
-    const target = ownedTarget(input.tabId);
+    const target = await diagnosticTarget(input.tabId, signal);
     diagnostics ??= await import('./diagnostics.mjs');
     if (['back', 'forward'].includes(operation)) args.type = operation;
     if (operation === 'screenshot') useAlias(args, 'outputPath', 'filePath');
@@ -222,7 +225,8 @@ async function action(input, signal) {
   if (route === 'cdp_browser') return result(await sendBrowserCommand(args, signal));
   if (route === 'cdp_events') return result(browserEvents(args));
   if (route === 'cdp_disconnect') return result(disconnectBrowserCdp());
-  if (route === 'close_tab' && diagnostics) await diagnostics.close(ownedTarget(input.tabId, true));
+  if (route === 'close_tab' && diagnostics)
+    await diagnostics.close(await diagnosticTarget(input.tabId, signal, true));
   return result(boundResult(input.tabId, await runChrome(route, { ...args, tabId: input.tabId }, signal)));
 }
 
@@ -270,7 +274,8 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
   } catch (error) {
     if (error instanceof BrowserRestriction) return result({ restriction: error.restriction });
     const message = error.message;
-    const code = error instanceof ArgumentError ? 'INVALID_ARGUMENT'
+    const code = ['CHROME_LIFECYCLE_PROTECTED', 'CHROME_UNREACHABLE'].includes(error.code) ? error.code
+      : error instanceof ArgumentError ? 'INVALID_ARGUMENT'
       : /policy|allowlist|outside scenario/.test(message)
       ? 'POLICY_DENIED'
       : /timed out|timeout/i.test(message)

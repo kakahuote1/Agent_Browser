@@ -86,10 +86,14 @@ const rule = object(
   },
   ['action'],
 );
-const check = object(
-  { selector: text, contains: text, state: choice('visible', 'hidden', 'enabled', 'checked'), frame: text },
-  ['selector'],
-);
+const check = {
+  ...object(
+    { selector: text, contains: text, state: choice('visible', 'hidden', 'enabled', 'checked'), frame: text },
+    ['selector'],
+  ),
+  if: { properties: { state: { const: 'hidden' } }, required: ['state'] },
+  then: { properties: { contains: false } },
+};
 export const scenarioSchema = object(
   {
     urls: list(text, 2, 1),
@@ -168,9 +172,11 @@ export const scenarioSchema = object(
   },
   ['urls'],
 );
+// Each of the 200 executable steps can contribute two paths (screenshot_diff).
+export const maxRecipeParameters = 400;
 export const parameters = {
   type: 'object',
-  maxProperties: 40,
+  maxProperties: maxRecipeParameters,
   propertyNames: label,
   additionalProperties: {
     anyOf: [{ type: 'string', maxLength: 16000 }, { type: 'number' }, flag, list(text, 20)],

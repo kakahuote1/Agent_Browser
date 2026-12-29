@@ -1,12 +1,17 @@
 export function watchResponse(filter) {
   let resolve;
-  const done = new Promise((r) => {
-    resolve = r;
-  });
+  let done;
   const requests = new Set();
   let requestSeen = false;
   let responseStatus;
   let loadingFailed = false;
+  function reset() {
+    requests.clear();
+    requestSeen = loadingFailed = false;
+    responseStatus = undefined;
+    done = new Promise((r) => { resolve = r; });
+  }
+  reset();
   const matches = (url) => {
     try {
       const u = new URL(url);
@@ -16,8 +21,16 @@ export function watchResponse(filter) {
     }
   };
   return {
+    reset,
     event(method, p, session) {
       const key = session + '/' + p.requestId;
+      // CDP reports the previous hop on requestWillBeSent, reusing the same ID.
+      const response = method === 'Network.responseReceived' ? p.response :
+        method === 'Network.requestWillBeSent' ? p.redirectResponse : undefined;
+      if (response && requests.has(key) && matches(response.url)) {
+        responseStatus = response.status;
+        if (!filter.status || responseStatus === filter.status) resolve();
+      }
       if (method === 'Network.requestWillBeSent') {
         requests.delete(key);
         if (
@@ -28,14 +41,6 @@ export function watchResponse(filter) {
           requests.add(key);
           requestSeen = true;
         }
-      }
-      if (
-        method === 'Network.responseReceived' &&
-        requests.has(key) &&
-        matches(p.response.url)
-      ) {
-        responseStatus = p.response.status;
-        if (!filter.status || responseStatus === filter.status) resolve();
       }
       if (method === 'Network.loadingFailed' && requests.has(key)) loadingFailed = true;
       if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') requests.delete(key);

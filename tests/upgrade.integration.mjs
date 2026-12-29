@@ -250,6 +250,12 @@ test('background order workflow: frames, one-shot HTTP/UI verification, files, c
   assert.equal(blocked.code, 'AUTHORIZATION_REQUIRED');
   assert.equal(blocked.restriction.id, 'tab.action_policy');
   assert.ok(expectedVisibility.includes((await action('environment')).visibility));
+  const doctor = await act('doctor', undefined, { deep: true, browsers: ['chromium'] });
+  assert.equal(doctor.render.ok, true);
+  assert.equal(doctor.service.restartRequired, false);
+});
+test('isolated browser sessions can be reaped independently', async t => {
+  const { call, act } = await harness(t);
   await call('action', {
     operation: 'tabs',
     session: 'isolated',
@@ -258,14 +264,12 @@ test('background order workflow: frames, one-shot HTTP/UI verification, files, c
   });
   const reaped = await act('doctor', undefined, { idleMs: 0 }, 'reap');
   assert.ok(reaped.closed.includes('isolated/idle-check'));
-  const doctor = await act('doctor', undefined, { deep: true, browsers: ['chromium'] });
-  assert.equal(doctor.render.ok, true);
-  assert.equal(doctor.service.restartRequired, false);
 });
 test('real React pages in isolated engines: version and screenshot comparison, accessibility, performance and network policies', async (t) => {
   const { out, origin, count, call } = await harness(t);
   const health = await call('action', { operation: 'doctor' });
   const browserNames = health.playwright.browsers.filter(({ available }) => available).map(({ browser }) => browser);
+  t.diagnostic('Scenario engines: ' + browserNames.join(', '));
   assert.ok(browserNames.includes('chromium'), 'Install Playwright Chromium before running integration tests.');
   const scenario = {
     urls: [origin + '/react-a', origin + '/react-b'],

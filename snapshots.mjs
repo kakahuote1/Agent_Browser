@@ -62,22 +62,39 @@ async function selectedTree(scope, selector, depth) {
     await send('Runtime.releaseObject', { objectId: result.objectId }).catch(() => {});
   }
 
-  // A hidden Chrome target can stall queryAXTree. Use the background-safe
-  // frame tree and apply the requested depth relative to this element.
-  const { nodes } = await send('Accessibility.getFullAXTree', { frameId });
-  const ids = new Map(nodes.map((node) => [node.nodeId, node]));
-  const root = nodes.find((node) => node.backendDOMNodeId === backendNodeId);
-  const filtered = [];
-  const visited = new Set();
-  function visit(node, remaining) {
-    if (!node || visited.has(node.nodeId)) return;
-    visited.add(node.nodeId);
-    filtered.push(node);
-    if (remaining === 0) return;
-    for (const child of node.childIds ?? []) visit(ids.get(child), remaining - 1);
+  function subtree(nodes, partial) {
+    const ids = new Map(nodes.map(node => [node.nodeId, node]));
+    const root = nodes.find(node => node.backendDOMNodeId === backendNodeId);
+    const filtered = [];
+    const visited = new Set();
+    function visit(node, remaining) {
+      if (!node) return !partial;
+      if (visited.has(node.nodeId)) return true;
+      visited.add(node.nodeId);
+      filtered.push(node);
+      if (remaining === 0) return true;
+      if (partial && !node.childIds) return false;
+      return (node.childIds ?? []).every(id => visit(ids.get(id), remaining - 1));
+    }
+    return visit(root, depth) ? filtered : null;
   }
-  visit(root, depth);
-  return filtered;
+
+  // Use a partial tree only if it covers the requested depth. Keep the
+  // background-safe full traversal for incomplete or unavailable responses.
+  let partial;
+  try {
+    partial = await send('Accessibility.getPartialAXTree', {
+      backendNodeId, fetchRelatives: depth !== 0,
+    }, 400);
+  } catch (error) {
+    if (error.restriction || error.name === 'AbortError') throw error;
+  }
+  if (partial?.nodes) {
+    const result = subtree(partial.nodes, true);
+    if (result) return result;
+  }
+  const { nodes } = await send('Accessibility.getFullAXTree', { frameId });
+  return subtree(nodes, false);
 }
 
 function snapshotNode(node) {

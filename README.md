@@ -10,7 +10,7 @@ Agent Browser MCP 是一个面向 AI Agent 与本地开发工作流的 Model Con
 - **后台无打扰自动化**：在任务独占的后台标签页中执行定位、点击、输入、拖拽、上传、下载和提取，不抢占用户焦点，不干扰现有浏览页面。
 - **声明式多步工作流**：支持条件分支（`if`）、循环（`repeat`）、跨 `iframe` 与 Shadow DOM 定位、单步后置校验（`expect`）、可逆设备预设、失败截图取证与幂等续跑（`resumeToken` + `continue`）。
 - **增量无障碍快照**：支持限定区域、仅保留可交互控件与跨 frame 快照；传入上一次的 `revision` 可返回 `unchanged` 或 `delta` 差分结果。
-- **完整的 CDP 与 DevTools 能力**：既支持面向任务标签的 DevTools 诊断（控制台、网络、性能追踪、Lighthouse、堆快照），也支持连接整实例 Chrome 发送任意 CDP 命令、查询实时协议定义与游标分页读取事件流。
+- **CDP 与 DevTools 诊断**支持任务标签的控制台、网络、性能追踪、Lighthouse 和堆快照，也可查询整实例 Chrome 的实时协议定义与事件流。附着模式保护浏览器及标签的生命周期。
 - **跨浏览器测试与前端审计**：支持 Chromium、Chrome、Edge、Firefox 和 WebKit 的声明式场景测试与可信 Playwright 脚本，内置多 URL 版本对比、多引擎像素视觉 diff、网络规则 Mock，以及 `axe-core` (WCAG)、`web-vitals` 和 React Fiber 渲染审计。
 - **隐私与安全边界**：内置密码与 OTP 输入框无障碍快照脱敏、仅保留元数据的脱敏 HAR 导出、任务级动作白名单与输出大小上限，以及面向敏感交互的结构化聊天授权机制（`AUTHORIZATION_REQUIRED`）。
 
@@ -62,7 +62,7 @@ npm run doctor
 
 ```sh
 npm run build
-npm install -g ./dist/agent-browser-mcp-3.0.0.tgz
+npm install -g ./dist/agent-browser-mcp-3.0.3.tgz
 agent-browser-mcp install
 agent-browser-mcp doctor
 ```
@@ -185,13 +185,32 @@ agent-browser-mcp --help        查看帮助信息
 }
 ```
 
+#### 3.0.3 附着到已运行的 Chrome
+
+- `tabs/open` 和 `tabs/follow` 先建立独立的最小化窗口，在其中的空白页打开后台标签。MCP 在导航前核对窗口 ID 和最小化状态。后续任务标签复用这个窗口和原登录环境。空白页被用户改用时会另建窗口。无法确认窗口归属时停止开页。一次性下载标签继续使用隐藏的独立上下文。
+- `tabs/close` 只接受本连接持有的 `tabId`。退出 MCP 时保留用户页和显式 `release` 的标签。如果清理后将没有普通窗口，保留一个最小化的空白页，让 Chrome 继续运行。结束整实例调试请用 `cdp/disconnect`。
+- 调试端口发现、WebSocket 握手和只读版本探测最多尝试三次。连接中断后，下一次操作会核对浏览器实例和原始目标，再恢复普通标签。重新获取快照后使用新的元素引用。显式 `release` 后仍需 `tabs/recover`。浏览器已重启、标签已关闭或一次性上下文已销毁时，旧句柄失效。已经发出的输入、导航和 CDP 命令不会自动重发。
+- `doctor` 会核对 WebSocket 是否能响应。附着端口无法确认时返回 `available=false` 和 `running=null`，可检查 `chrome.reason` 和启动快捷方式的调试端口。更新后重连 MCP，核对 `service.version` 和 `service.restartRequired`。
+
 ### 2. 多步工作流与单步后置校验（`agent_browser_workflow`）
+
+3.0.2 的条件与回执规则
+
+- `if`、`wait`、`assert`、`expect` 和续跑 `guard` 会在同一次页面求值中核对 URL、文档就绪状态和元素条件。等待响应时可以指定重定向前的路径及状态码。多候选定位在同一次求值内复用开放的 Shadow DOM 根列表。
+- `select` 在事件处理后核对选中的值。页面同步回滚或替换控件会得到 `VALUE_REJECTED`，动作已经发出。异步业务处理仍应通过 `expect` 核对。
+- 导航、刷新使用当前步骤的剩余预算，底层单次加载上限为 8 秒。超时后先检查页面。步骤 `elapsedMs` 含验证和观察，可按 `actionMs`、`verifyMs` 和 `observeMs` 查看各阶段，未执行的阶段不计入。
+- 指定 `selector` 的快照优先读取局部无障碍树。局部结果不足或获取超时时回退到整帧读取，沿用原有的深度与截断规则。
+- 跨浏览器场景会结合目标输入事件、请求身份和开始时间检查响应。仍建议用界面条件区分操作后的同路径并发请求。`hidden` 不接受 `contains`。检查未执行时返回 `passed:null`、`notRun:true`，页面对比按计划编号报告差异。
 
 - 单步、工作流步骤和 `expect` / `guard` 都支持 `locator` 或 `locators`。`{ "css": ".choice", "text": "确认" }` 匹配同时满足两项的元素；列表中的定位器按顺序尝试。匹配到多个元素时，错误结果可提供候选数量和当前帧的少量 `ref`。
 - Chrome 的 `press` 支持 `Esc`、`Ctrl+a`、`Cmd+a`、`PageUp`、`PageDown` 等写法。`Cmd` 对应 `Meta`。`urlIs` 默认精确比较；`urlMatch: "ignore_trailing_slash"` 可显式忽略 HTTP(S) 路径末尾的一个斜杠。
 - `tabs/open`、导航和输入操作可加 `observe: true`，在同一次调用返回交互快照。传入 `observe: { "since": "<revision>" }` 请求增量。`background: false` 也会在后台打开，返回 `background: true`。
 - `network/log` 和 `network/export` 的 `hostname` 接受域名、带端口的主机名或 HTTP(S) URL。过滤按实际主机名，结果回显该主机名。网络记录继续使用脱敏的来源和状态信息。
-- 流程失败时，`pending` 表示尚无动作发出，`dispatch-attempted` 表示结果不确定，`dispatched` 表示已发出动作。后两种可能带 `resumeToken`，先检查业务状态，再用 `continue` 执行剩余步骤。
+- 流程失败时，`phase` 只描述失败的那一步。`pending` 表示本步尚未发出，`dispatch-attempted` 表示结果不确定，`dispatched` 表示已发出动作。先查看 `completed`，不要重发已执行的输入。
+- 后两种状态可能带 `resumeToken`。可以先在同一标签截图，再用 `continue` 传入 `token` 和 `guard`。续跑沿用原验证框架、设备设置、已选分支、循环位置和剩余执行预算。导航或新输入可使令牌失效。校验失败时先查看业务状态。
+- `contains` 和 `state` 需要 `locator` 或 `locators`。无效的 CSS 会报错，不能单凭选择器错误进入 `elseSteps`。响应校验只接受本次派发尝试开始后的匹配请求。页面有同路径轮询时，建议同时校验业务文案。
+- 输入时若焦点离开目标，`type`、`paste` 和带定位器的 `press` 会停止。`fill` 遇到浏览器拒绝的值或同步回读不一致会返回 `VALUE_REJECTED`。检查错误阶段再决定下一步。
+- 默认 Chrome 的 `extract` 可用 `selector` 限定唯一元素。`limit` 在链接、JSON-LD 和行提取模式限制条数，在文本和 HTML 模式限制字符数，截短的 HTML 可能不完整。结构化提取同时传 `row` 与 `fields`，省略 `mode`。配方回放最多接受 400 个参数。
 
 在动作发出前先监听目标 HTTP 响应，点击后同时校验响应状态与页面提示（支持跨 iframe 的快照引用 `ref`）：
 
@@ -217,7 +236,8 @@ agent-browser-mcp --help        查看帮助信息
 通过 `agent_browser_action` 调用 `operation: "cdp"` 可直接操作专用 Chrome 的 CDP 接口：
 
 - `variant: "protocol"`：读取当前 Chrome 的 live `/json/protocol`，支持按 `query` 搜索方法名及返回参数 Schema。
-- `variant: "browser"`：发送任意浏览器级或目标级 CDP 命令（例如先调用 `Target.getTargets`、`Target.attachToTarget` with `flatten: true`，再携带返回的 `sessionId` 发送目标级命令）。
+- `variant: "browser"` 支持浏览器级和目标级 CDP 命令。调用 `Target.attachToTarget` 时指定 `flatten: true`，后续目标级命令携带返回的 `sessionId`。
+- 附着模式下，两个 CDP 入口都拦截直接关闭、崩溃、创建目标、销毁上下文及旧式嵌套消息等操作，返回 `CHROME_LIFECYCLE_PROTECTED`。可用 `protocol` 的 `blockedOnly: true` 查询具体方法。其余命令仍可影响共享实例，调试时仅操作授权目标。
 - `variant: "events"`：通过 `after` 游标分页消费调试事件，支持按 `sessionId`、完整事件名或 `Network.` 等域前缀过滤；缓冲上限为 1024 条或 4 MiB，落后于已清理区间时返回 `dropped: true`。
 - `variant: "disconnect"`：断开浏览器级调试连接并清空事件队列，不关闭浏览器。
 
@@ -299,7 +319,7 @@ npm test
 npm run install:browsers -- chromium firefox webkit
 npm run test:live
 
-# 构建发布包 (dist/agent-browser-mcp-3.0.0.tgz)
+# 构建发布包 (dist/agent-browser-mcp-3.0.3.tgz)
 npm run build
 
 # 独立临时目录安装并执行端到端 MCP 冒烟测试
@@ -327,6 +347,7 @@ agent_browser/
 ├── spec.mjs                    # 公共 JSON Schema 组件与场景校验规则
 ├── chrome-runtime.mjs          # 托管模式 Chromium 生命周期与临时目录管理
 ├── chrome-cdp.mjs              # Chrome CDP WebSocket 客户端与协议读取
+├── task-window.mjs             # 附着模式下的最小化任务窗口和关闭保护
 ├── browser-cdp.mjs             # 整浏览器级 CDP 连接与有界事件缓冲区
 ├── chrome.mjs                  # 任务标签管理、策略拦截与 Chrome 操作实现
 ├── chrome-schema.mjs           # Chrome 原生操作的 Schema 定义

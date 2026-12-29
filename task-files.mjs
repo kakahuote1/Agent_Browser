@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { dirname, extname, join, basename, isAbsolute } from 'node:path';
 import { createReadStream } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { maxRecipeParameters } from './spec.mjs';
 export function validateFilePath(path) {
   if (typeof path !== 'string' || !isAbsolute(path) || !basename(path) || basename(path).includes(':')) {
     throw new Error('Provide an absolute file path.');
@@ -96,9 +97,10 @@ export function instantiate(steps, params) {
 export function recordedSteps(steps) {
   let number = 0;
   const sensitive = new Set(['value', 'values', 'files', 'url', 'outputPath', 'baselinePath']);
-  return JSON.parse(
-    JSON.stringify(steps, (key, value) => (sensitive.has(key) ? '{{input' + ++number + '}}' : value)),
-  );
+  const result = JSON.stringify(steps, (key, value) => (sensitive.has(key) ? '{{input' + ++number + '}}' : value));
+  if (number > maxRecipeParameters)
+    throw Error('Recording exceeds the replay parameter limit. Split the workflow.');
+  return JSON.parse(result);
 }
 
 export function systemClipboard(action, value) {

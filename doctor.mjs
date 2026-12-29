@@ -63,7 +63,10 @@ export async function runDoctor(probeChrome, chromeConfig = {}) {
   const [chrome, playwright] = await Promise.all([
     probeChrome().then(
       (status) => status ?? { available: true, running: true },
-      (error) => ({ available: false, running: false, reason: error.message }),
+      (error) => ({
+        available: false, running: chromeConfig.mode === 'attach' ? null : false,
+        reason: error.message, ...(error.code === 'CHROME_UNREACHABLE' && { code: error.code }),
+      }),
     ),
     checkPlaywright(),
   ]);
