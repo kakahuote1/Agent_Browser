@@ -62,7 +62,7 @@ npm run doctor
 
 ```sh
 npm run build
-npm install -g ./dist/agent-browser-mcp-3.0.5.tgz
+npm install -g ./dist/agent-browser-mcp-3.0.6.tgz
 agent-browser-mcp install
 agent-browser-mcp doctor
 ```
@@ -185,7 +185,9 @@ agent-browser-mcp --help        查看帮助信息
 }
 ```
 
-#### 3.0.5 附着到已运行的 Chrome
+#### 3.0.6 附着到已运行的 Chrome
+
+一次性标签（`disposable: true`）在独立的浏览器上下文中运行。每个标签用同一条专用连接创建上下文和隐藏页。关页、断线或 MCP 退出时，由 Chrome 在断开连接时先清理隐藏页，再释放上下文。旧版直接释放仍有隐藏页的上下文，可能导致整个 Chrome 崩溃。升级后请重新连接所有使用旧版的 MCP 客户端，再执行一次性任务。
 
 - `tabs/open` 默认使用 Chrome 的隐藏目标，无需可见窗口、辅助页或模拟点击。常规任务沿用原浏览器配置及登录环境。返回 `hidden: true`，默认视口为 1280 × 800。`tabs/follow` 继承原任务的模式。一次性下载仍使用独立上下文。
 - 隐藏目标适合查找控件、填表、提取和网络诊断。需要像素截图时，在首次开页时显式指定 `{"action":"open","url":"https://example.org/","renderMode":"minimized"}`。这个模式直接创建只有任务页的独立最小化窗口。每个任务页对应一个窗口。MCP 不会自动切换模式、重载表单或操作旧版本留下的标签。
@@ -321,7 +323,7 @@ npm test
 npm run install:browsers -- chromium firefox webkit
 npm run test:live
 
-# 构建发布包 (dist/agent-browser-mcp-3.0.5.tgz)
+# 构建发布包 (dist/agent-browser-mcp-3.0.6.tgz)
 npm run build
 
 # 独立临时目录安装并执行端到端 MCP 冒烟测试

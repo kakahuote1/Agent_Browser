@@ -8,14 +8,15 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { browserTestEnv } from './browser-env.mjs';
 import { createServer as http } from 'node:http';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
-async function start(endpoint = '') {
+async function start(endpoint = '', stage) {
   const client = new Client({ name: 'attached-chrome-regression', version: '1' });
   await client.connect(new StdioClientTransport({
     command: process.execPath, args: [fileURLToPath(new URL('../main.mjs', import.meta.url))],
-    env: { ...browserTestEnv(), AGENT_BROWSER_CDP_URL: endpoint, AGENT_BROWSER_HEADLESS: 'true' },
+    env: { ...browserTestEnv(), AGENT_BROWSER_CDP_URL: endpoint, AGENT_BROWSER_HEADLESS: 'true',
+      ...(stage && { AGENT_BROWSER_STAGING: stage }) },
     stderr: 'pipe',
   }));
   async function call(operation, args = {}, tabId, variant) {
@@ -108,6 +109,91 @@ async function setup(t) {
   };
   return { host, endpoint: chrome.endpoint, pages, windowOf, exists, fixture, intact, initial };
 }
+
+test('closing a disposable task preserves the original browser, user windows and other clients',
+  { timeout: 55000 }, async t => {
+    const { host, endpoint, fixture, intact, exists } = await setup(t);
+    assert.notEqual(new URL(endpoint).port, '9223');
+    const peer = await start(endpoint);
+    t.after(() => peer.stop());
+    const other = await start(endpoint);
+    t.after(() => other.stop());
+    const live = await other.open('data:text/html,<title>other client</title>');
+    const before = (await host.send('Target.getBrowserContexts')).browserContextIds;
+    const { tabId } = await peer.call('tabs', {
+      action: 'open', url: 'data:text/html,<title>private</title>', disposable: true,
+    });
+    const owned = await peer.target(tabId);
+    assert.notEqual(owned.browserContextId, fixture.browserContextId);
+    assert.equal(owned.title, 'private');
+    await peer.call('tabs', { action: 'close' }, tabId);
+    await eventually(async () => !(await host.send('Target.getBrowserContexts')).browserContextIds.includes(owned.browserContextId));
+    assert.equal(await exists(owned.targetId), false, 'hidden target outlived its context');
+    assert.deepEqual((await host.send('Target.getBrowserContexts')).browserContextIds, before);
+    assert.equal((await other.target(live.tabId)).title, 'other client');
+    await intact();
+  });
+
+test('disposable downloads end with their creator, actions channel or MCP, without losing user pages',
+  { timeout: 90000 }, async t => {
+    const { host, endpoint, exists, intact, windowOf } = await setup(t);
+    assert.notEqual(new URL(endpoint).port, '9223');
+    const dir = await mkdtemp(join(browserTestEnv().AGENT_BROWSER_STAGING, 'disposable-test-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const server = http((req, res) => {
+      if (req.url === '/file') {
+        res.writeHead(200, { 'Content-Disposition': 'attachment; filename="test.txt"' });
+        return res.end('downloaded');
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<title>local</title><a href="/child">follow</a>');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const url = 'http://127.0.0.1:' + server.address().port;
+    const contexts = async () => (await host.send('Target.getBrowserContexts')).browserContextIds.sort();
+    const original = await contexts();
+    for (const mode of ['owner', 'actions', 'exit', 'all']) {
+      const stage = await mkdtemp(join(dir, mode + '-'));
+      const relay = await relayTo(endpoint);
+      const peer = await start(relay.url, stage);
+      try {
+        const first = await peer.call('tabs', { action: 'open', url, disposable: true });
+        assert.equal(first.hidden, true);
+        const a = await peer.target(first.tabId);
+        await assert.rejects(windowOf(a.targetId), /window not found|no browser window/i);
+        const download = await peer.call('download', {
+          url: url + '/file', outputPath: join(dir, mode + '.txt'), fileCheck: { minBytes: 10 },
+        }, first.tabId);
+        assert.equal(download.completed[0].result.bytes, 10);
+        const second = (await peer.call('tabs', { action: 'follow', locator: { css: 'a' } }, first.tabId)).completed[0].result;
+        const b = await peer.target(second.tabId);
+        assert.notEqual(a.browserContextId, b.browserContextId);
+        assert.deepEqual(await contexts(), [...original, a.browserContextId, b.browserContextId].sort());
+        assert.equal(relay.channels.size, 3);
+        const [actions, creator] = relay.channels;
+        if (mode === 'owner') {
+          relay.dropOne(creator);
+          await eventually(async () => !(await contexts()).includes(a.browserContextId));
+          assert.equal(await exists(a.targetId), false);
+          assert.equal((await peer.target(second.tabId)).title, 'local');
+          await peer.call('tabs', { action: 'close' }, second.tabId);
+        } else if (mode === 'actions') relay.dropOne(actions);
+        else if (mode === 'exit') await peer.stop();
+        else relay.drop();
+        await eventually(async () => (await contexts()).length === original.length);
+        assert.deepEqual(await contexts(), original);
+        assert.equal(await exists(a.targetId), false);
+        assert.equal(await exists(b.targetId), false);
+        await eventually(async () => !(await readdir(stage)).length);
+        await intact();
+      } finally {
+        await peer.stop();
+        relay.stop();
+      }
+    }
+  });
 
 test('three simultaneous clients never create UI targets or markers and cannot close each other',
   { timeout: 90000 }, async t => {

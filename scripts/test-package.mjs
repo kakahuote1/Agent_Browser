@@ -109,6 +109,22 @@ try {
     const blocked = await attached('cdp', { method: 'Browser.close' }, undefined, 'browser');
     assert.equal(blocked.structuredContent?.code, 'CHROME_LIFECYCLE_PROTECTED');
     assert.equal((await attached('tabs', { action: 'close' }, owned)).isError, undefined);
+    const temporary = await attached('tabs', { action: 'open', url: 'about:blank', disposable: true });
+    assert.equal(temporary.isError, undefined, temporary.content[0].text);
+    const task = JSON.parse(temporary.content[0].text);
+    assert.equal(task.hidden, true);
+    assert.equal(task.disposable, true);
+    const infoReply = await attached('cdp', { method: 'Target.getTargetInfo' }, task.tabId);
+    const target = JSON.parse(infoReply.content[0].text).targetInfo;
+    assert.equal((await attached('tabs', { action: 'close' }, task.tabId)).isError, undefined);
+    const inspect = method => call('cdp', { variant: 'browser', arguments: { method } });
+    for (let i = 0; i < 50; i++) {
+      const { browserContextIds } = await inspect('Target.getBrowserContexts');
+      if (!browserContextIds.includes(target.browserContextId)) break;
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    assert.ok(!(await inspect('Target.getBrowserContexts')).browserContextIds.includes(target.browserContextId));
+    assert.ok(!(await inspect('Target.getTargets')).targetInfos.some(item => item.targetId === target.targetId));
     const shot = await attached('tabs', { action: 'open', renderMode: 'minimized',
       url: 'data:text/html,<title>Screenshot check</title><h1>Capture</h1>' });
     assert.equal(shot.isError, undefined, shot.content[0].text);

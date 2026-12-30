@@ -38,7 +38,7 @@ export class HiddenTabs {
     this.#dial = dial;
   }
 
-  async open(connection, signal) {
+  async open(connection, signal, { disposable = false } = {}) {
     signal?.throwIfAborted();
     if (this.#supportedIdentity !== connection.identity) {
       // Older Chrome versions may silently ignore unrecognized parameters.
@@ -52,12 +52,26 @@ export class HiddenTabs {
     }
     const owner = await this.#dial(connection.identity, () => {}, signal);
     try {
+      // Chromium's TargetHandler clears its hidden targets before disposing
+      // contexts on detach. Explicitly disposing a context while its hidden
+      // WebContents is still alive can crash the entire attached browser.
+      // Keep both resources on this one socket even when a reply is lost.
+      let contextId;
+      if (disposable) {
+        ({ browserContextId: contextId } = await owner.send(
+          'Target.createBrowserContext', { disposeOnDetach: true }, undefined, 8000, signal,
+        ));
+        if (typeof contextId !== 'string' || !contextId)
+          throw Error('Chrome did not return a disposable browser context ID.');
+      }
       const { targetId } = await owner.send('Target.createTarget', {
         url: 'about:blank', hidden: true, background: true, focus: false,
+        ...(disposable && { browserContextId: contextId }),
       }, undefined, 8000, signal);
       if (!targetId) throw Error('Chrome did not return a hidden target ID.');
       const { targetInfo } = await connection.send('Target.getTargetInfo', { targetId }, undefined, 8000, signal);
       if (!owner.connected || targetInfo.targetId !== targetId ||
+          (disposable && targetInfo.browserContextId !== contextId) ||
           !['other', 'page'].includes(targetInfo.type) || targetInfo.url !== 'about:blank') {
         throw Error('The hidden task target could not be verified. No task URL was opened.');
       }
@@ -70,7 +84,7 @@ export class HiddenTabs {
         });
       if (window !== null) throw Error('Chrome returned a visible target. No task URL was opened.');
       signal?.throwIfAborted();
-      return { owner, targetId };
+      return { owner, targetId, contextId };
     } catch (error) {
       owner.socket.close();
       throw error;

@@ -22,7 +22,9 @@ export { chromeTools } from './chrome-schema.mjs';
 
 const tabs = new Map();
 const sessions = new Map();
-const hiddenTabs = browserMode().mode === 'attach' ? new HiddenTabs() : undefined;
+const attached = browserMode().mode === 'attach';
+const hiddenTabs = new HiddenTabs();
+const downloadCleanups = new Set();
 let connection;
 
 function invalidateSnapshot(tab) {
@@ -152,21 +154,21 @@ async function connect(signal) {
   connection?.socket.close();
   const next = await connectChrome(onEvent, signal);
   connection = next;
+  next.socket.addEventListener('close', () => {
+    if (connection !== next) return;
+    // Disposable tasks also depend on the download events on this channel.
+    // They cannot be recovered on a fresh connection.
+    for (const tab of tabs.values()) if (tab.contextId) discardTab(tab);
+  }, { once: true });
   sessions.clear();
   for (const tab of [...tabs.values()]) {
     invalidateSnapshot(tab);
     tab.suspended = true;
     tab.frameSessions.clear();
     if (tab.browserIdentity !== next.identity || tab.contextId) {
-      if (tab.downloadDirectory) await downloads.cleanup(tab.downloadDirectory);
-      discardTab(tab);
+      await discardTab(tab);
     }
   }
-}
-
-async function cleanDisconnectedDownloads() {
-  const directories = [...tabs.values()].map((tab) => tab.downloadDirectory).filter(Boolean);
-  await Promise.allSettled(directories.map((directory) => downloads.cleanup(directory)));
 }
 
 function validatedUrl(value) {
@@ -179,11 +181,21 @@ function validatedUrl(value) {
 }
 
 function discardTab(tab) {
-  tab.owner?.socket.close();
   tabs.delete(tab.id);
+  tab.owner?.socket.close();
   sessions.delete(tab.sessionId);
   for (const child of tab.frameSessions.values()) sessions.delete(child);
   tab.finishLoad?.(new Error('The owned tab was closed or detached.'));
+  // Either socket can disconnect first. All paths share the same cleanup.
+  if (tab.downloadDirectory && !tab.cleanup) {
+    const pending = tab.cleanup = downloads.cleanup(tab.downloadDirectory);
+    downloadCleanups.add(pending);
+    pending.then(() => downloadCleanups.delete(pending), () => {
+      downloadCleanups.delete(pending);
+      process.stderr.write('Agent Browser could not remove a disposable download directory.\n');
+    });
+  }
+  return tab.cleanup;
 }
 
 async function load(tab, method, params, deadline = Date.now() + timeout, signal) {
@@ -232,7 +244,7 @@ async function load(tab, method, params, deadline = Date.now() + timeout, signal
 }
 
 async function openTab({ url: value, name, policy, disposable = false, renderMode }, signal) {
-  if (renderMode && (!hiddenTabs || disposable))
+  if (renderMode && (!attached || disposable))
     throw Error('renderMode is only available for regular tasks on attached Chrome.');
   const pageUrl = validatedUrl(value);
   await connect(signal);
@@ -246,22 +258,16 @@ async function openTab({ url: value, name, policy, disposable = false, renderMod
   let downloadDirectory;
   let tab;
   try {
-    if (disposable) {
-      ({ browserContextId: contextId } = await connection.send('Target.createBrowserContext', {
-        disposeOnDetach: true,
-      }));
-      downloadDirectory = await downloads.configure(connection, contextId);
-    }
     if (renderMode === 'minimized') {
       ({ targetId, windowId } = await openMinimized(connection));
-    } else if (hiddenTabs && !contextId) {
-      ({ targetId, owner } = await hiddenTabs.open(connection, signal));
+    } else if (attached || disposable) {
+      ({ targetId, owner, contextId } = await hiddenTabs.open(connection, signal, { disposable }));
+      if (contextId) downloadDirectory = await downloads.configure(connection, contextId);
     } else {
       ({ targetId } = await connection.send('Target.createTarget', {
         url: 'about:blank',
         background: true,
         focus: false,
-        ...(contextId && { browserContextId: contextId, hidden: true }),
       }));
     }
     const { sessionId } = await connection.send('Target.attachToTarget', { targetId, flatten: true });
@@ -293,23 +299,19 @@ async function openTab({ url: value, name, policy, disposable = false, renderMod
     await connection.send('Page.enable', {}, sessionId);
     await connection.send('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId);
     await attachFrames(sessionId);
-    if (owner || contextId) await prepareHiddenTab(connection, sessionId);
+    if (owner) await prepareHiddenTab(connection, sessionId);
     if (windowId !== undefined) await verifyMinimized(connection, targetId, windowId);
     signal?.throwIfAborted();
     if (pageUrl !== 'about:blank') await load(tab, 'Page.navigate', { url: pageUrl }, undefined, signal);
     return { tabId: tab.id, ...(name && { name }), ...(owner && { hidden: true }),
       ...(windowId !== undefined && { renderMode: 'minimized' }), disposable: Boolean(contextId), background: true };
   } catch (error) {
-    if (!tab?.dialog || contextId || owner) {
-      if (contextId)
-        await connection
-          .send('Target.disposeBrowserContext', { browserContextId: contextId })
-          .catch(() => {});
-      else if (owner) owner.socket.close();
+    if (!tab?.dialog || owner) {
+      if (owner) owner.socket.close();
       else if (windowId !== undefined) await closeMinimized(connection, targetId, windowId).catch(() => {});
       else if (targetId) await connection.send('Target.closeTarget', { targetId }).catch(() => {});
-      if (downloadDirectory) await downloads.cleanup(downloadDirectory);
-      if (tab) discardTab(tab);
+      if (tab) await discardTab(tab);
+      else if (downloadDirectory) await downloads.cleanup(downloadDirectory);
       throw error;
     }
     throw new Error('A browser dialog requires user interaction on owned tab ' + tab.id + '.');
@@ -318,16 +320,13 @@ async function openTab({ url: value, name, policy, disposable = false, renderMod
 
 async function closeTab(tab) {
   if (tab.browserIdentity !== connection.identity) throw Error('The original browser expired.');
-  if (tab.contextId) {
-    await connection.send('Target.disposeBrowserContext', { browserContextId: tab.contextId });
-  } else if (tab.windowId !== undefined) {
+  if (tab.windowId !== undefined) {
     await closeMinimized(connection, tab.targetId, tab.windowId);
   } else if (!tab.owner) {
     const result = await connection.send('Target.closeTarget', { targetId: tab.targetId });
     if (!result.success) throw new Error('Chrome could not close the owned tab.');
   }
-  discardTab(tab);
-  if (tab.downloadDirectory) await downloads.cleanup(tab.downloadDirectory);
+  await discardTab(tab);
   return { closed: true };
 }
 
@@ -705,12 +704,11 @@ export async function closeChrome() {
   for (const tab of [...tabs.values()]) {
     if (tab.owner) discardTab(tab);
   }
-  if (hiddenTabs && tabs.size && !connection?.connected) await connect().catch(() => {});
+  if (attached && tabs.size && !connection?.connected) await connect().catch(() => {});
   if (connection?.connected) {
-    const owned = [...tabs.values()].filter(tab => (!tab.dialog || tab.contextId) && !(hiddenTabs && tab.released));
+    const owned = [...tabs.values()].filter(tab => !tab.dialog && !(attached && tab.released));
     await Promise.allSettled(owned.map(closeTab));
     connection.socket.close();
-  } else {
-    await cleanDisconnectedDownloads();
   }
+  await Promise.allSettled([...downloadCleanups]);
 }
