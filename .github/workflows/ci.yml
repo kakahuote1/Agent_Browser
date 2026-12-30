@@ -12,8 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The Ubuntu 26.04 hosted image cannot start our sandboxed retained sessions.
-        os: [windows-latest, ubuntu-24.04, macos-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 18
     steps:
@@ -35,6 +34,26 @@ jobs:
         run: |
           mkdir -m 700 "$RUNNER_TEMP/ab"
           echo "AGENT_BROWSER_STAGING=$RUNNER_TEMP/ab" >> "$GITHUB_ENV"
+      - name: Enable the Chromium sandbox for the installed Playwright shell
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # Keep Ubuntu's namespace restriction and Chromium sandbox enabled.
+          # Load a memory-only rule for a single executable on this hosted runner.
+          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true) != 1 ]]; then
+            exit 0
+          fi
+          shells=("$HOME"/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell)
+          [[ ${#shells[@]} == 1 && -x "${shells[0]}" ]]
+          binary=$(realpath "${shells[0]}")
+          [[ $binary =~ ^/home/runner/\.cache/ms-playwright/chromium_headless_shell-[0-9]+/chrome-headless-shell-linux64/chrome-headless-shell$ ]]
+          sudo apparmor_parser --add <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile agent-browser-ci "$binary" flags=(unconfined) {
+            userns,
+          }
+          EOF
       - name: Install browsers on Windows and macOS
         if: runner.os != 'Linux'
         run: npm run install:browsers -- chromium firefox webkit
