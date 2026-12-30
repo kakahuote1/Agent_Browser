@@ -51,7 +51,7 @@ const step = (name, variant) => own('step:' + name, variant);
 const dev = (name, variant) => own('dev:' + name, variant);
 const head = (name, variant) => ['edge:' + name, 'headless', variant];
 
-register('tabs', 'lifecycle', 'Manage task tabs. On attached Chrome, open and follow use a separate minimized task window. Close only by owned tabId.', [
+register('tabs', 'lifecycle', 'Manage task tabs. Attached Chrome defaults to hidden targets. Request renderMode=minimized at open for screenshots. Follow inherits the mode. Close only by owned tabId.', [
   own('list_tabs', 'list'),
   own('open_tab', 'open'),
   own('close_tab', 'close'),

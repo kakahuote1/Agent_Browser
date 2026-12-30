@@ -151,7 +151,8 @@ export async function runTabWorkflow(
       frameSnapshot: (step) => snapshotFrames(frame, step),
       overlays,
       clipboard: (scope) => (scope === 'system' ? systemClipboard('read') : (tab.clipboard ?? '')),
-      openLink: (url, name) => openTab({ url, name, policy: tab.policy, disposable: Boolean(tab.contextId) }),
+      openLink: (url, name) => openTab({ url, name, policy: tab.policy, disposable: Boolean(tab.contextId),
+        ...(tab.windowId !== undefined && { renderMode: 'minimized' }) }, signal),
       async armResponse(filter) {
         const watch = watchResponse(filter);
         tab.responseWatch = watch;

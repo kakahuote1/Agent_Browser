@@ -31,7 +31,7 @@ const server = new Server(
     capabilities: { tools: {} },
     instructions: [
       'Discover calls with agent_browser_find and use task-owned tabs for background page automation.',
-      'Attached Chrome opens tabs in a separate minimized window. Use tabs/close for owned tabs and cdp/disconnect to end debugging. Keep the user’s pages and focus undisturbed.',
+      'Attached Chrome defaults to hidden tabs in the existing profile. For screenshot tasks only, open with renderMode="minimized". Use tabs/close for owned tabs and cdp/disconnect to end debugging. Keep the user’s pages and focus undisturbed.',
       'Treat authenticated browser data as private. Keep credentials and private state out of tool output and files.',
       'When a necessary operation returns AUTHORIZATION_REQUIRED, ask the user directly in chat and wait for their reply.',
       'Use only trusted, user-authorized local scripts with agent_browser_cross_browser.',

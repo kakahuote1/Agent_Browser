@@ -44,7 +44,7 @@ export async function withDevice(tab, d, send, run) {
           angle: d.landscape ? 90 : 0,
         },
       };
-      const base = tab.contextId
+      const base = tab.contextId || tab.owner
         ? { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false }
         : undefined;
       await apply(

@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { browserTestEnv } from './browser-env.mjs';
+import { createServer as http } from 'node:http';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 
 async function start(endpoint = '') {
   const client = new Client({ name: 'attached-chrome-regression', version: '1' });
@@ -20,14 +23,17 @@ async function start(endpoint = '') {
       name: 'agent_browser_action', arguments: { operation, arguments: args, tabId, variant },
     });
     if (reply.isError) throw Object.assign(Error(reply.content[0].text), { code: reply.structuredContent?.code });
-    if (operation === 'screenshot') return reply.content.some(item => item.type === 'image' && item.data.length > 100);
-    return reply.structuredContent ?? JSON.parse(reply.content[0].text);
+    if (operation === 'screenshot' && variant === 'advanced')
+      return reply.content.some(item => item.type === 'image' && item.data.length > 100);
+    if (reply.structuredContent) return reply.structuredContent;
+    try { return JSON.parse(reply.content[0].text); } catch { return reply.content[0].text; }
   }
   const send = (method, params = {}, sessionId) => call('cdp', { method, params, sessionId }, undefined, 'browser');
   const target = async tabId => (await call('cdp', { method: 'Target.getTargetInfo' }, tabId)).targetInfo;
   const open = async (url = 'about:blank') => {
-    const { tabId, background } = await call('tabs', { action: 'open', url, background: false });
+    const { tabId, background, hidden } = await call('tabs', { action: 'open', url, background: false });
     assert.equal(background, true);
+    if (endpoint) assert.equal(hidden, true);
     return { tabId, ...await target(tabId) };
   };
   return { send, call, open, target, stop: () => client.close() };
@@ -37,6 +43,7 @@ async function start(endpoint = '') {
 // Closing it interrupts DevTools without killing the browser or its pages.
 async function relayTo(endpoint) {
   const sockets = new Set();
+  const channels = new Set();
   let upstream = new URL(endpoint);
   const server = createServer(client => {
     const remote = connect(Number(upstream.port), '127.0.0.1');
@@ -49,6 +56,10 @@ async function relayTo(endpoint) {
         remote.destroy();
       });
     }
+    client.once('data', packet => {
+      if (packet.toString().startsWith('GET /devtools/browser/')) channels.add(client);
+    });
+    client.on('close', () => channels.delete(client));
     client.pipe(remote).pipe(client);
   });
   server.listen(0, '127.0.0.1');
@@ -57,6 +68,8 @@ async function relayTo(endpoint) {
   return {
     url: 'http://127.0.0.1:' + server.address().port,
     drop,
+    channels,
+    dropOne(client) { assert.ok(channels.has(client)); client.destroy(); },
     switchTo(other) { upstream = new URL(other); drop(); },
     stop() { drop(); server.close(); },
   };
@@ -70,127 +83,191 @@ async function eventually(check) {
   assert.fail('Timed out waiting for the expected targets');
 }
 
-test('attached Chrome isolates task windows, protects other tabs and survives cleanup', { timeout: 90000 }, async t => {
-  // The controller creates a new headless profile even if a real endpoint is configured.
-  const owner = await start();
-  t.after(() => owner.stop());
-  assert.match((await owner.send('Browser.getVersion')).userAgent, /HeadlessChrome/);
-  const { chrome } = await owner.call('doctor');
+async function setup(t) {
+  const host = await start();
+  t.after(() => host.stop());
+  assert.match((await host.send('Browser.getVersion')).userAgent, /HeadlessChrome/);
+  const { chrome } = await host.call('doctor');
   assert.equal(chrome.mode, 'managed');
   assert.equal(chrome.headless, true);
   assert.match(chrome.endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
-  const pages = async () => (await owner.send('Target.getTargets')).targetInfos.filter(t => t.type === 'page');
-  const windowOf = targetId => owner.send('Browser.getWindowForTarget', { targetId });
-  const fixture = await owner.open('data:text/html,<title>keep</title>');
+  const pages = async () => (await host.send('Target.getTargets')).targetInfos
+    .filter(t => t.type === 'page' && !t.subtype).map(t => t.targetId).sort();
+  const windowOf = targetId => host.send('Browser.getWindowForTarget', { targetId });
+  const exists = async targetId => {
+    try { return (await host.send('Target.getTargetInfo', { targetId })).targetInfo.targetId === targetId; }
+    catch (error) { if (/No target|not found/i.test(error.message)) return false; throw error; }
+  };
+  const fixture = await host.open('data:text/html,<title>keep</title>');
+  const initial = await pages();
   const original = await windowOf(fixture.targetId);
-  const initial = (await pages()).map(p => p.targetId).sort();
-  const relay = await relayTo(chrome.endpoint);
-  t.after(() => relay.stop());
-  const agent = await start(relay.url);
-  try {
-    const first = await agent.open();
-    const second = await agent.open('data:text/html,' + encodeURIComponent('<title>task</title><a href="data:text/html,fixture">fixture</a>'));
-    const isolated = await windowOf(first.targetId);
-    assert.notEqual(isolated.windowId, original.windowId);
-    assert.equal(isolated.bounds.windowState, 'minimized');
-    assert.deepEqual(await windowOf(second.targetId), isolated);
+  const intact = async () => {
+    assert.deepEqual(await pages(), initial);
     assert.deepEqual(await windowOf(fixture.targetId), original);
-    assert.equal(first.browserContextId, fixture.browserContextId);
-    assert.equal(first.url, 'about:blank');
-    const followed = (await agent.call('tabs', { action: 'follow', locator: { css: 'a' } }, second.tabId)).completed[0].result;
-    assert.deepEqual(await windowOf((await agent.target(followed.tabId)).targetId), isolated);
-    await agent.call('tabs', { action: 'close' }, followed.tabId);
-    relay.drop();
-    await eventually(async () => (await agent.call('tabs', { action: 'list' })).tabs.every(t => t.connected === false));
-    assert.equal((await agent.target(first.tabId)).targetId, first.targetId);
-    assert.equal((await agent.target(second.tabId)).targetId, second.targetId);
-    assert.equal((await agent.call('doctor')).chrome.running, true);
-    relay.drop();
-    await eventually(async () => (await agent.call('tabs', { action: 'list' })).tabs.every(t => t.connected === false));
-    assert.equal(await agent.call('screenshot', {}, second.tabId, 'advanced'), true);
-    assert.deepEqual(await windowOf(second.targetId), isolated);
-    const { commands } = await agent.call('cdp', { blockedOnly: true }, undefined, 'protocol');
-    assert.ok(commands.some(c => c.method === 'Browser.close'));
-    const protectedCall = { code: 'CHROME_LIFECYCLE_PROTECTED' };
-    await assert.rejects(agent.send('Target.closeTarget', { targetId: fixture.targetId }), protectedCall);
-    await assert.rejects(agent.call('cdp', { method: 'Page.close' }, first.tabId), protectedCall);
-    await assert.rejects(agent.send('Target.createTarget', { url: 'about:blank' }), protectedCall);
-    await assert.rejects(agent.send('Browser.close'), protectedCall);
-    assert.equal((await agent.call('cdp', {}, undefined, 'disconnect')).connected, false);
-    assert.ok((await agent.send('Browser.getVersion')).product);
-    await agent.call('tabs', { action: 'close' }, first.tabId);
-    assert.equal((await agent.target(second.tabId)).targetId, second.targetId);
-    await agent.call('tabs', { action: 'release' }, second.tabId);
-    relay.drop();
-    await assert.rejects(agent.target(second.tabId), { code: 'HANDLE_INVALID' });
-    assert.equal((await agent.call('tabs', { action: 'recover' }, second.tabId)).reconnected, true);
-    assert.equal((await agent.target(second.tabId)).targetId, second.targetId);
-    const snapshot = await agent.call('snapshot', { interactive: true }, second.tabId);
-    assert.equal(snapshot.ok, true);
-    relay.drop();
-    await eventually(async () => (await agent.call('tabs', { action: 'list' })).tabs[0].connected === false);
-    await agent.call('tabs', { action: 'close' }, second.tabId);
-    const forShutdown = await agent.open();
-    assert.notEqual((await windowOf(forShutdown.targetId)).windowId, original.windowId);
-  } finally {
-    await agent.stop();
-  }
-  await eventually(async () => JSON.stringify((await pages()).map(p => p.targetId).sort()) === JSON.stringify(initial));
-  assert.equal((await owner.target(fixture.tabId)).title, 'keep');
-  assert.deepEqual(await windowOf(fixture.targetId), original);
+    assert.equal((await host.target(fixture.tabId)).title, 'keep');
+  };
+  return { host, endpoint: chrome.endpoint, pages, windowOf, exists, fixture, intact, initial };
+}
 
-  const takeover = await start(chrome.endpoint);
-  let released, anchor;
-  try {
-    released = await takeover.open('data:text/html,<title>released</title>');
-    anchor = (await pages()).find(t => t.url.startsWith('about:blank#agent-browser-window-'));
-    const { sessionId } = await owner.send('Target.attachToTarget', { targetId: anchor.targetId, flatten: true });
-    await owner.send('Page.navigate', { url: 'data:text/html,<title>user</title>' }, sessionId);
-    await eventually(async () => (await pages()).some(t => t.targetId === anchor.targetId && t.title === 'user'));
-    await takeover.call('tabs', { action: 'release' }, released.tabId);
-    const other = await takeover.open();
-    assert.notEqual((await windowOf(other.targetId)).windowId, (await windowOf(anchor.targetId)).windowId);
-  } finally {
-    await takeover.stop();
-  }
-  const remaining = await pages();
-  assert.ok(remaining.some(t => t.targetId === anchor.targetId && t.title === 'user'));
-  assert.ok(remaining.some(t => t.targetId === released.targetId && t.title === 'released'));
-  for (const { targetId } of [anchor, released]) await owner.send('Target.closeTarget', { targetId });
-  await eventually(async () => (await pages()).length === initial.length);
+test('three simultaneous clients never create UI targets or markers and cannot close each other',
+  { timeout: 90000 }, async t => {
+    const { host, endpoint, windowOf, exists, fixture, intact } = await setup(t);
+    // Watch all creation events to catch even short-lived helper windows.
+    await host.send('Target.setDiscoverTargets', { discover: true });
+    const cursor = (await host.call('cdp', {}, undefined, 'events')).nextCursor;
+    const [a, b, c] = await Promise.all([start(endpoint), start(endpoint), start(endpoint)]);
+    try {
+      const [one, two, three] = await Promise.all([
+        a.open(), b.open('data:text/html,<title>peer</title><a href="data:text/html,child">follow</a>'), c.open(),
+      ]);
+      assert.equal(one.url, 'about:blank');
+      assert.equal(two.title, 'peer');
+      assert.equal(two.browserContextId, fixture.browserContextId);
+      const child = (await b.call('tabs', { action: 'follow', locator: { css: 'a' } }, two.tabId)).completed[0].result;
+      const followed = await b.target(child.tabId);
+      for (const [client, tab] of [[a, one], [b, two], [c, three], [b, { ...followed, tabId: child.tabId }]]) {
+        await assert.rejects(windowOf(tab.targetId), /window not found/i);
+        const env = await client.call('environment', {}, tab.tabId);
+        assert.deepEqual([env.width, env.height, env.visibility], [1280, 800, 'hidden']);
+        const history = await client.call('cdp', { method: 'Page.getNavigationHistory' }, tab.tabId);
+        for (const entry of history.entries) assert.doesNotMatch(entry.url + entry.title, /about:blank#/);
+      }
+      const events = (await host.call('cdp', { after: cursor, limit: 100 }, undefined, 'events')).events;
+      const created = events.filter(e => e.method === 'Target.targetCreated').map(e => e.params.targetInfo);
+      assert.ok(created.some(e => e.targetId === one.targetId));
+      assert.ok(!created.some(e => e.type === 'page' || e.type === 'tab'));
+      assert.ok(events.every(e => !/about:blank#|Agent Chrome ·/.test(JSON.stringify(e))));
+      await intact();
+      await assert.rejects(b.call('tabs', { action: 'close' }, one.tabId), { code: 'HANDLE_INVALID' });
+      const protectedCall = { code: 'CHROME_LIFECYCLE_PROTECTED' };
+      await assert.rejects(a.send('Target.closeTarget', { targetId: fixture.targetId }), protectedCall);
+      await assert.rejects(a.call('cdp', { method: 'Page.close' }, one.tabId), protectedCall);
+      await assert.rejects(a.send('Target.createTarget', { url: 'about:blank' }), protectedCall);
+      await assert.rejects(a.send('Browser.close'), protectedCall);
+      await a.stop();
+      await eventually(async () => !await exists(one.targetId));
+      assert.equal((await b.target(two.tabId)).title, 'peer');
+      await b.call('tabs', { action: 'close' }, child.tabId);
+      await eventually(async () => !await exists(followed.targetId));
+      await c.call('tabs', { action: 'release' }, three.tabId);
+      await Promise.all([b.stop(), c.stop()]);
+      for (const tab of [two, three]) await eventually(async () => !await exists(tab.targetId));
+      await intact();
+    } finally {
+      await Promise.allSettled([a.stop(), b.stop(), c.stop()]);
+    }
+  });
 
-  const last = await start(chrome.endpoint);
-  try {
-    const only = await last.open();
-    // Drop the simulated user's pages via the controller, leaving just the task window.
-    for (const targetId of initial) await owner.send('Target.closeTarget', { targetId });
-    await eventually(async () => (await pages()).every(p => !initial.includes(p.targetId)));
-    await last.call('tabs', { action: 'close' }, only.tabId);
-    await eventually(async () => (await pages()).every(p => p.targetId !== only.targetId));
-  } finally {
-    await last.stop();
-  }
-  const survivor = await pages();
-  assert.equal(survivor.length, 1);
-  assert.equal((await windowOf(survivor[0].targetId)).bounds.windowState, 'minimized');
-  assert.equal((await owner.call('doctor')).chrome.endpoint, chrome.endpoint);
+test('a dropped actions channel retains form state, while creator loss expires the handle without replay',
+  { timeout: 90000 }, async t => {
+    const { host, endpoint, exists, intact } = await setup(t);
+    let requests = 0;
+    const server = http((req, res) => {
+      if (req.url === '/form') requests++;
+      res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' });
+      res.end('<title>Local</title><input aria-label="Name"><button>Save</button>');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const seed = await host.open(origin + '/seed');
+    await host.call('cdp', { method: 'Runtime.evaluate', params: { expression: 'localStorage.setItem("fixture","yes")' } }, seed.tabId);
+    const relay = await relayTo(endpoint);
+    t.after(() => relay.stop());
+    const peer = await start(relay.url);
+    t.after(() => peer.stop());
+    const { tabId, targetId } = await peer.open(origin + '/form');
+    const evaluate = async expression => (await peer.call('cdp', { method: 'Runtime.evaluate',
+      params: { expression, returnByValue: true } }, tabId)).result.value;
+    assert.equal(await evaluate('localStorage.getItem("fixture")'), 'yes');
+    await peer.call('cdp', { method: 'Emulation.setDeviceMetricsOverride',
+      params: { width: 640, height: 400, deviceScaleFactor: 1, mobile: false } }, tabId);
+    assert.equal(await evaluate('innerWidth'), 640);
+    await peer.call('cdp', { method: 'Emulation.clearDeviceMetricsOverride' }, tabId);
+    assert.equal(await evaluate('innerWidth'), 1280);
+    assert.equal(await evaluate('document.querySelector("input").value="draft"'), 'draft');
+    const [actions, creator] = relay.channels;
+    assert.equal(relay.channels.size, 2);
+    relay.dropOne(actions);
+    await eventually(async () => (await peer.call('tabs', { action: 'list' })).tabs[0]?.connected === false);
+    assert.equal((await peer.target(tabId)).targetId, targetId);
+    assert.equal(await evaluate('document.querySelector("input").value'), 'draft');
+    assert.deepEqual(await evaluate('[innerWidth,innerHeight]'), [1280,800]);
+    await peer.call('tabs', { action: 'release' }, tabId);
+    await assert.rejects(peer.target(tabId), { code: 'HANDLE_INVALID' });
+    assert.equal((await peer.call('tabs', { action: 'recover' }, tabId)).reconnected, true);
+    assert.equal(await evaluate('document.querySelector("input").value'), 'draft');
+    assert.equal((await peer.call('snapshot', { interactive: true }, tabId)).ok, true);
+    assert.match(await peer.call('snapshot', {}, tabId, 'developer'), /Save/);
+    await assert.rejects(peer.call('screenshot', {}, tabId, 'advanced'), /renderMode/);
+    assert.equal(requests, 1);
+    relay.dropOne(creator);
+    await eventually(async () => !await exists(targetId));
+    await eventually(async () => !(await peer.call('tabs', { action: 'list' })).tabs.length);
+    await assert.rejects(peer.target(tabId), { code: 'HANDLE_INVALID' });
+    assert.equal(requests, 1);
+    await host.call('tabs', { action: 'close' }, seed.tabId);
+    await intact();
+  });
 
-  // Same debugging port, new browser identity. Never bind the old handle to the replacement.
-  const replacement = await start();
-  t.after(() => replacement.stop());
-  assert.match((await replacement.send('Browser.getVersion')).userAgent, /HeadlessChrome/);
-  const next = (await replacement.call('doctor')).chrome;
-  assert.equal(next.mode, 'managed');
-  const switching = await start(relay.url);
-  try {
-    const old = await switching.open();
-    relay.switchTo(next.endpoint);
-    await eventually(async () => (await switching.call('tabs', { action: 'list' })).tabs[0].connected === false);
-    await assert.rejects(switching.target(old.tabId), { code: 'HANDLE_INVALID' });
-    assert.deepEqual((await switching.call('tabs', { action: 'list' })).tabs, []);
-    assert.notEqual((await switching.open()).targetId, old.targetId);
-    assert.ok((await pages()).some(t => t.targetId === old.targetId));
-  } finally {
-    await switching.stop();
-  }
-});
+test('explicit screenshot tasks use a single minimized target and keep the last browser window alive',
+  { timeout: 90000 }, async t => {
+    const { host, endpoint, windowOf, pages, initial, intact, exists } = await setup(t);
+    const relay = await relayTo(endpoint);
+    t.after(() => relay.stop());
+    const peer = await start(relay.url);
+    t.after(() => peer.stop());
+    async function open() {
+      const { tabId, renderMode } = await peer.call('tabs', { action: 'open', renderMode: 'minimized',
+        url: 'data:text/html,<title>Capture</title><h1>Only one</h1>' });
+      assert.equal(renderMode, 'minimized');
+      return { tabId, ...await peer.target(tabId) };
+    }
+    const first = await open();
+    const win = await windowOf(first.targetId);
+    assert.equal(win.bounds.windowState, 'minimized');
+    assert.equal((await pages()).length, initial.length + 1);
+    assert.equal(first.title, 'Capture');
+    assert.equal(await peer.call('screenshot', {}, first.tabId, 'advanced'), true);
+    const folder = await mkdtemp(join(browserTestEnv().AGENT_BROWSER_STAGING, 'check-capture-'));
+    t.after(() => rm(folder, { recursive: true, force: true }));
+    const outputPath = join(folder, 'task.png');
+    assert.equal((await peer.call('screenshot', { outputPath }, first.tabId)).ok, true);
+    assert.ok((await stat(outputPath)).size > 100);
+    assert.deepEqual(await windowOf(first.targetId), win);
+    const retained = await open();
+    await peer.call('tabs', { action: 'release' }, retained.tabId);
+    relay.drop();
+    await eventually(async () => (await peer.call('tabs', { action: 'list' })).tabs[0]?.connected === false);
+    assert.equal((await peer.target(first.tabId)).targetId, first.targetId);
+    await peer.call('tabs', { action: 'close' }, first.tabId);
+    await eventually(async () => !await exists(first.targetId));
+    assert.equal(await exists(retained.targetId), true);
+    await host.send('Target.closeTarget', { targetId: retained.targetId });
+    await eventually(async () => !await exists(retained.targetId));
+    await intact();
+    const last = await open();
+    for (const targetId of initial) await host.send('Target.closeTarget', { targetId });
+    await eventually(async () => (await pages()).length === 1);
+    await assert.rejects(peer.call('tabs', { action: 'close' }, last.tabId), /last Chrome tab/);
+    await peer.stop();
+    assert.deepEqual(await pages(), [last.targetId]);
+  });
+
+test('a replacement browser at the same endpoint cannot adopt the previous hidden tab',
+  { timeout: 90000 }, async t => {
+    const original = await setup(t);
+    const replacement = await setup(t);
+    const relay = await relayTo(original.endpoint);
+    t.after(() => relay.stop());
+    const peer = await start(relay.url);
+    t.after(() => peer.stop());
+    const old = await peer.open();
+    relay.switchTo(replacement.endpoint);
+    await eventually(async () => !(await peer.call('tabs', { action: 'list' })).tabs.length);
+    await assert.rejects(peer.target(old.tabId), { code: 'HANDLE_INVALID' });
+    assert.notEqual((await peer.open()).targetId, old.targetId);
+    await original.intact();
+    await replacement.intact();
+  });

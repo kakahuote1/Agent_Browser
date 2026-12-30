@@ -45,11 +45,15 @@ function tool(name, description, properties = {}, required = []) {
 export const chromeTools = [
   tool(
     'open_tab',
-    'Open a background tab. Attached Chrome uses a separate minimized task window. Disposable tabs use a separate hidden context.',
+    'Open a background tab. Attached Chrome defaults to a hidden target in the existing profile. Request renderMode=minimized at open if screenshots are needed. Disposable tabs use a separate hidden context.',
     {
       url,
       name: label,
       policy: taskPolicy,
+      renderMode: {
+        type: 'string', enum: ['hidden', 'minimized'],
+        description: 'Attached Chrome only. Default hidden has no visible window. For screenshots, explicitly choose minimized at open time to use a dedicated minimized window.',
+      },
       disposable: {
         type: 'boolean',
         description: 'Use a disposable context and enable verified downloads. Defaults to false.',
@@ -62,7 +66,7 @@ export const chromeTools = [
   tool('list_tabs', 'List only the tabs opened by this connection.', {}),
   tool(
     'release_tab',
-    'Detach an owned regular tab. Use recover before further actions. Attached Chrome leaves released tabs open on MCP shutdown.',
+    'Detach an owned regular tab. Use recover before further actions. Hidden tabs expire on MCP shutdown.',
     { tabId },
     ['tabId'],
   ),

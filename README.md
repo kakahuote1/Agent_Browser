@@ -62,7 +62,7 @@ npm run doctor
 
 ```sh
 npm run build
-npm install -g ./dist/agent-browser-mcp-3.0.3.tgz
+npm install -g ./dist/agent-browser-mcp-3.0.5.tgz
 agent-browser-mcp install
 agent-browser-mcp doctor
 ```
@@ -185,11 +185,13 @@ agent-browser-mcp --help        查看帮助信息
 }
 ```
 
-#### 3.0.3 附着到已运行的 Chrome
+#### 3.0.5 附着到已运行的 Chrome
 
-- `tabs/open` 和 `tabs/follow` 先建立独立的最小化窗口，在其中的空白页打开后台标签。MCP 在导航前核对窗口 ID 和最小化状态。后续任务标签复用这个窗口和原登录环境。空白页被用户改用时会另建窗口。无法确认窗口归属时停止开页。一次性下载标签继续使用隐藏的独立上下文。
-- `tabs/close` 只接受本连接持有的 `tabId`。退出 MCP 时保留用户页和显式 `release` 的标签。如果清理后将没有普通窗口，保留一个最小化的空白页，让 Chrome 继续运行。结束整实例调试请用 `cdp/disconnect`。
-- 调试端口发现、WebSocket 握手和只读版本探测最多尝试三次。连接中断后，下一次操作会核对浏览器实例和原始目标，再恢复普通标签。重新获取快照后使用新的元素引用。显式 `release` 后仍需 `tabs/recover`。浏览器已重启、标签已关闭或一次性上下文已销毁时，旧句柄失效。已经发出的输入、导航和 CDP 命令不会自动重发。
+- `tabs/open` 默认使用 Chrome 的隐藏目标，无需可见窗口、辅助页或模拟点击。常规任务沿用原浏览器配置及登录环境。返回 `hidden: true`，默认视口为 1280 × 800。`tabs/follow` 继承原任务的模式。一次性下载仍使用独立上下文。
+- 隐藏目标适合查找控件、填表、提取和网络诊断。需要像素截图时，在首次开页时显式指定 `{"action":"open","url":"https://example.org/","renderMode":"minimized"}`。这个模式直接创建只有任务页的独立最小化窗口。每个任务页对应一个窗口。MCP 不会自动切换模式、重载表单或操作旧版本留下的标签。
+- 若浏览器不支持隐藏目标，默认开页会直接报错。隐藏目标缺少可靠的截图表面，截图请求会提示使用最小化模式。隐藏页与独立下载页都不会自动升级为可见标签。
+- 隐藏页的生命周期由单独的调试连接维持。页面操作连接中断时，可在同一浏览器内重新附着原目标，重新获取快照后使用新的元素引用。维持连接断开、MCP 退出或浏览器重启后，隐藏页会失效，未保存的内容可能丢失。MCP 不会重放已发出的提交、输入、导航和 CDP 命令。
+- `tabs/close` 只接受本连接持有的 `tabId`。`tabs/release` 后在同一 MCP 内用 `tabs/recover` 继续操作。需要跨 MCP 退出保留页面时，用最小化模式并显式释放。用户移走或恢复的窗口、最后一个普通标签不会被自动关闭。结束整实例调试请用 `cdp/disconnect`。
 - `doctor` 会核对 WebSocket 是否能响应。附着端口无法确认时返回 `available=false` 和 `running=null`，可检查 `chrome.reason` 和启动快捷方式的调试端口。更新后重连 MCP，核对 `service.version` 和 `service.restartRequired`。
 
 ### 2. 多步工作流与单步后置校验（`agent_browser_workflow`）
@@ -319,7 +321,7 @@ npm test
 npm run install:browsers -- chromium firefox webkit
 npm run test:live
 
-# 构建发布包 (dist/agent-browser-mcp-3.0.3.tgz)
+# 构建发布包 (dist/agent-browser-mcp-3.0.5.tgz)
 npm run build
 
 # 独立临时目录安装并执行端到端 MCP 冒烟测试
@@ -347,7 +349,8 @@ agent_browser/
 ├── spec.mjs                    # 公共 JSON Schema 组件与场景校验规则
 ├── chrome-runtime.mjs          # 托管模式 Chromium 生命周期与临时目录管理
 ├── chrome-cdp.mjs              # Chrome CDP WebSocket 客户端与协议读取
-├── task-window.mjs             # 附着模式下的最小化任务窗口和关闭保护
+├── task-window.mjs             # 隐藏目标的生命周期和可选最小化窗口
+├── window-lock.mjs             # 协调同一浏览器的跨进程关闭保护
 ├── browser-cdp.mjs             # 整浏览器级 CDP 连接与有界事件缓冲区
 ├── chrome.mjs                  # 任务标签管理、策略拦截与 Chrome 操作实现
 ├── chrome-schema.mjs           # Chrome 原生操作的 Schema 定义

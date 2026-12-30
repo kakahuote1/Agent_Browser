@@ -107,34 +107,12 @@ test('attached DevTools transport', { timeout: 25000 }, async t => {
     for (const method of ['Browser.getVersion', 'Target.attachToTarget', 'Runtime.evaluate']) checkCommand(method);
   });
 
-  await t.test('closing leaves moved tabs and restored windows untouched', async () => {
-    const { TaskWindow } = await import('../task-window.mjs');
-    for (const [windowId, windowState] of [[8, 'minimized'], [7, 'normal']]) {
-      const cdp = { async send(method, { targetId }) {
-        assert.equal(method, 'Browser.getWindowForTarget');
-        assert.equal(targetId, 'ours');
-        return { windowId, bounds: { windowState } };
-      } };
-      await assert.rejects(new TaskWindow().close(cdp, 'ours', 7), /left open/);
-    }
-  });
-
-  await t.test('unsupported minimized windows fail before opening a task URL', async () => {
-    const { TaskWindow } = await import('../task-window.mjs');
-    const cdp = { async send(method, params) {
-      switch (method) {
-        case 'Target.createTarget':
-          assert.match(params.url, /^about:blank#/);
-          assert.equal(params.newWindow, true);
-          assert.equal(params.windowState, 'minimized');
-          assert.equal(params.background, true);
-          assert.equal(params.focus, false);
-          return { targetId: 'blank' };
-        case 'Browser.getWindowForTarget': return { windowId: 1, bounds: { windowState: 'normal' } };
-        case 'Target.getTargets': return { targetInfos: [{ type: 'page', targetId: 'blank' }] };
-        default: assert.fail('Unexpected command: ' + method);
-      }
-    } };
-    await assert.rejects(new TaskWindow().open(cdp), /minimized task window/);
+  await t.test('attached Chrome refuses to create a tab if hidden targets are unsupported', async () => {
+    reply = (req, res) => res.end(JSON.stringify(req.url === '/json/version'
+      ? version : { domains: [{ domain: 'Target', commands: [] }] }));
+    await assert.rejects(runChrome('open_tab', { url: 'about:blank' }), /does not support hidden targets/);
+    assert.deepEqual((await runChrome('list_tabs', {})).tabs, []);
+    const { closeChrome } = await import('../chrome.mjs');
+    await closeChrome();
   });
 });

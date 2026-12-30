@@ -29,6 +29,9 @@ async function connect(targetId) {
     defaultViewport: null,
     // Chromium's tab targets are containers. Their child page is filtered by the exact owned target ID.
     protocolTimeout: 60000,
+    // Chrome identifies protocol-only pages as type "other". Only promote
+    // the exact target already verified by this MCP connection.
+    _isPageTarget: target => target._targetId === targetId,
     targetFilter: (target) =>
       target.type() === 'tab' || target.type() === 'browser' || target._targetId === targetId,
   });

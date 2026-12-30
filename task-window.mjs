@@ -1,5 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { connectCdp, readProtocol } from './chrome-cdp.mjs';
 import { setTimeout as wait } from 'node:timers/promises';
+import { withWindowLock } from './window-lock.mjs';
 import { browserMode } from './chrome-runtime.mjs';
 
 const lifecycle = new Set([
@@ -23,124 +24,112 @@ export function checkCommand(method) {
   });
 }
 
-const minimized = { newWindow: true, windowState: 'minimized', background: true, focus: false };
-const windowOf = (cdp, targetId) => cdp.send('Browser.getWindowForTarget', { targetId });
-const pages = async cdp => (await cdp.send('Target.getTargets', {
-  filter: [{ type: 'page' }, { exclude: true }],
-})).targetInfos.filter(t => t.type === 'page' && !t.subtype);
+// Hidden targets share the attached profile but belong to their creating
+// browser socket. Keep that socket independent of both page operations and
+// browser-wide diagnostics. A lost create response can then be cleaned up by
+// closing only this socket, without guessing which page was just created.
+export class HiddenTabs {
+  #supportedIdentity;
+  #protocol;
+  #dial;
 
-// One blank, minimized window per MCP connection. CDP createTarget cannot address
-// an existing window. An accelerator-click from our own blank page can.
-export class TaskWindow {
-  #anchor;
-  #closing = new Set();
+  constructor(protocol = readProtocol, dial = connectCdp) {
+    this.#protocol = protocol;
+    this.#dial = dial;
+  }
 
-  async #valid(cdp) {
-    const anchor = this.#anchor;
-    if (!anchor || anchor.identity !== cdp.identity) return false;
+  async open(connection, signal) {
+    signal?.throwIfAborted();
+    if (this.#supportedIdentity !== connection.identity) {
+      // Older Chrome versions may silently ignore unrecognized parameters.
+      // Never try creating a visible tab to test whether hidden is supported.
+      const { domains } = await this.#protocol(signal);
+      const create = domains.find(d => d.domain === 'Target')?.commands?.find(c => c.name === 'createTarget');
+      if (!create?.parameters?.some(p => p.name === 'hidden' && p.type === 'boolean')) {
+        throw Error('This Chrome does not support hidden targets. No visible tab was opened.');
+      }
+      this.#supportedIdentity = connection.identity;
+    }
+    const owner = await this.#dial(connection.identity, () => {}, signal);
     try {
-      const { targetInfo } = await cdp.send('Target.getTargetInfo', { targetId: anchor.targetId });
-      if (targetInfo.url !== anchor.url || targetInfo.targetId !== anchor.targetId) return false;
-      const win = await windowOf(cdp, anchor.targetId);
-      return win.windowId === anchor.windowId && win.bounds.windowState === 'minimized';
+      const { targetId } = await owner.send('Target.createTarget', {
+        url: 'about:blank', hidden: true, background: true, focus: false,
+      }, undefined, 8000, signal);
+      if (!targetId) throw Error('Chrome did not return a hidden target ID.');
+      const { targetInfo } = await connection.send('Target.getTargetInfo', { targetId }, undefined, 8000, signal);
+      if (!owner.connected || targetInfo.targetId !== targetId ||
+          !['other', 'page'].includes(targetInfo.type) || targetInfo.url !== 'about:blank') {
+        throw Error('The hidden task target could not be verified. No task URL was opened.');
+      }
+      // Verify separation before sending any task URL. A protocol error or
+      // timeout is not in itself evidence that the target has no window.
+      const window = await connection.send('Browser.getWindowForTarget', { targetId }, undefined, 8000, signal)
+        .catch(error => {
+          if (/^(?:Browser window not found|No browser window found)\.?$/i.test(error.message)) return null;
+          throw error;
+        });
+      if (window !== null) throw Error('Chrome returned a visible target. No task URL was opened.');
+      signal?.throwIfAborted();
+      return { owner, targetId };
     } catch (error) {
-      if (/No target|No window|not found/i.test(error.message)) return false;
+      owner.socket.close();
       throw error;
     }
   }
+}
 
-  async #create(cdp) {
-    const url = 'about:blank#agent-browser-window-' + randomUUID();
-    const { targetId } = await cdp.send('Target.createTarget', { url, ...minimized });
-    const win = await windowOf(cdp, targetId);
-    if (win.bounds.windowState !== 'minimized') {
-      if (await this.#hasOtherWindow(cdp, targetId))
-        await cdp.send('Target.closeTarget', { targetId });
-      throw Error('Chrome did not provide a minimized task window. No task URL was opened.');
-    }
-    this.#anchor = { identity: cdp.identity, targetId, url, windowId: win.windowId };
-  }
+export async function prepareHiddenTab(connection, sessionId) {
+  // Protocol-only targets have no native window to size their render surface.
+  await connection.send('Emulation.setDeviceMetricsOverride', {
+    width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
+  }, sessionId);
+}
 
-  async open(cdp) {
-    if (!await this.#valid(cdp)) await this.#create(cdp);
-    const anchor = this.#anchor;
-    const url = 'about:blank#agent-browser-tab-' + randomUUID();
-    const { sessionId } = await cdp.send('Target.attachToTarget', {
-      targetId: anchor.targetId, flatten: true,
+// A composited surface is opt-in. The created tab itself holds the task:
+// there is no helper, marker, click, activate, restore or second window.
+export async function openMinimized(cdp) {
+  const { targetId } = await cdp.send('Target.createTarget', {
+    url: 'about:blank', newWindow: true, windowState: 'minimized', background: true, focus: false,
+  });
+  const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget', { targetId });
+  if (!Number.isSafeInteger(windowId) || bounds.windowState !== 'minimized')
+    throw Error('Chrome did not provide a minimized window. No task URL was opened.');
+  return { targetId, windowId };
+}
+
+export async function verifyMinimized(cdp, targetId, windowId) {
+  const win = await cdp.send('Browser.getWindowForTarget', { targetId });
+  if (win.windowId !== windowId || win.bounds.windowState !== 'minimized')
+    throw Error('The owned tab moved or the window was restored. It was left open.');
+}
+
+export async function closeMinimized(cdp, targetId, windowId) {
+  return withWindowLock(cdp, async () => {
+    await verifyMinimized(cdp, targetId, windowId);
+    const { targetInfos } = await cdp.send('Target.getTargets', {
+      filter: [{ type: 'page' }, { exclude: true }],
     });
-    try {
-      // Keep the marker check and click in the same task. Never insert page
-      // content, dispatch OS input, or navigate the window's existing tabs.
-      const { result } = await cdp.send('Runtime.evaluate', {
-        expression: `(() => {
-          if (location.href !== ${JSON.stringify(anchor.url)}) return false;
-          const link = document.createElement('a');
-          link.href = ${JSON.stringify(url)};
-          link.rel = 'noopener';
-          link.dispatchEvent(new MouseEvent('click', {
-            view: window, bubbles: true, cancelable: true, ${process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'}: true
-          }));
-          return true;
-        })()`,
-        userGesture: true, returnByValue: true,
-      }, sessionId);
-      if (result.value !== true) throw Error('The task window changed before opening the tab.');
-    } finally {
-      await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    const tab = targetInfos.find(t => t.targetId === targetId);
+    if (!tab) throw Error('The original owned tab expired.');
+    let survivor = false;
+    for (const t of targetInfos) {
+      if (t.type !== 'page' || t.subtype || t.targetId === targetId ||
+          t.browserContextId !== tab.browserContextId || t.url.startsWith('devtools:')) continue;
+      const win = await cdp.send('Browser.getWindowForTarget', { targetId: t.targetId }).catch(() => null);
+      if (win) { survivor = true; break; }
     }
-    // Match the random blank marker before sending any requested URL. A
-    // concurrent user-created target can never be selected by list position.
-    for (const delay of [0, 25, 50, 100, 200, 400]) {
-      if (delay) await wait(delay);
-      const child = (await pages(cdp)).find(t => t.url === url && t.targetId !== anchor.targetId);
-      if (!child) continue;
-      const win = await windowOf(cdp, child.targetId);
-      if (win.windowId === anchor.windowId && win.bounds.windowState === 'minimized')
-        return { targetId: child.targetId, windowId: win.windowId };
-      await this.close(cdp, child.targetId, win.windowId);
-      break;
-    }
-    throw Error('Chrome could not open a background tab inside the minimized task window.');
-  }
-
-  async #hasOtherWindow(cdp, targetId) {
-    const targets = await pages(cdp);
-    const current = targets.find(t => t.targetId === targetId);
-    if (!current) throw Error('The owned tab has already closed.');
-    for (const id of this.#closing) {
-      if (!targets.some(t => t.targetId === id)) this.#closing.delete(id);
-    }
-    for (const other of targets) {
-      if (other.targetId === targetId || this.#closing.has(other.targetId) ||
-          other.browserContextId !== current.browserContextId || other.url.startsWith('devtools:')) continue;
-      // Hidden download targets and prerenders cannot keep a visible window alive.
-      if (await windowOf(cdp, other.targetId).catch(() => null)) return true;
-    }
-    return false;
-  }
-
-  async close(cdp, targetId, windowId) {
-    const win = await windowOf(cdp, targetId);
-    if (win.windowId !== windowId || win.bounds.windowState !== 'minimized')
-      throw Error('The owned tab moved or the task window was restored. It was left open.');
-    if (!await this.#hasOtherWindow(cdp, targetId)) {
-      // The user may have closed both their original window and our anchor.
-      await this.#create(cdp);
-    }
+    if (!survivor) throw Error('This is the last Chrome tab. It was left open.');
+    await verifyMinimized(cdp, targetId, windowId);
     const { success } = await cdp.send('Target.closeTarget', { targetId });
     if (!success) throw Error('Chrome could not close the owned tab.');
-    this.#closing.add(targetId);
-  }
-
-  async cleanup(cdp) {
-    if (!await this.#valid(cdp)) return;
-    const { targetId } = this.#anchor;
-    if (!await this.#hasOtherWindow(cdp, targetId)) return;
-    if (!await this.#valid(cdp)) return;
-    const { success } = await cdp.send('Target.closeTarget', { targetId });
-    if (success) {
-      this.#closing.add(targetId);
-      this.#anchor = undefined;
+    // Chrome can acknowledge a close before removing the target.
+    for (const ms of [0, 15, 30, 60, 120, 240, 480]) {
+      if (ms) await wait(ms);
+      const current = await cdp.send('Target.getTargetInfo', { targetId }).catch(error => {
+        if (!/No target|not found/i.test(error.message)) throw error;
+      });
+      if (!current) return;
     }
-  }
+    throw Error('Chrome has not confirmed that the owned tab closed.');
+  });
 }

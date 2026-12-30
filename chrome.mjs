@@ -3,7 +3,7 @@ import { Downloads } from './downloads.mjs';
 import { BrowserRestriction } from './browser-restrictions.mjs';
 import { connectChrome } from './chrome-cdp.mjs';
 import { browserMode, managedBrowserAvailable, scratchRoot } from './chrome-runtime.mjs';
-import { TaskWindow, checkCommand } from './task-window.mjs';
+import { HiddenTabs, prepareHiddenTab, openMinimized, verifyMinimized, closeMinimized, checkCommand } from './task-window.mjs';
 import { runTabWorkflow } from './tab-workflow.mjs';
 import { NetworkLog } from './network-log.mjs';
 import { normalizeLocatorFields } from './workflow.mjs';
@@ -22,7 +22,7 @@ export { chromeTools } from './chrome-schema.mjs';
 
 const tabs = new Map();
 const sessions = new Map();
-const taskWindow = browserMode().mode === 'attach' ? new TaskWindow() : undefined;
+const hiddenTabs = browserMode().mode === 'attach' ? new HiddenTabs() : undefined;
 let connection;
 
 function invalidateSnapshot(tab) {
@@ -179,6 +179,7 @@ function validatedUrl(value) {
 }
 
 function discardTab(tab) {
+  tab.owner?.socket.close();
   tabs.delete(tab.id);
   sessions.delete(tab.sessionId);
   for (const child of tab.frameSessions.values()) sessions.delete(child);
@@ -230,12 +231,9 @@ async function load(tab, method, params, deadline = Date.now() + timeout, signal
   }
 }
 
-async function cleanupWindow() {
-  if (taskWindow && ![...tabs.values()].some(t => !t.contextId))
-    await taskWindow.cleanup(connection).catch(() => {});
-}
-
-async function openTab({ url: value, name, policy, disposable = false }, signal) {
+async function openTab({ url: value, name, policy, disposable = false, renderMode }, signal) {
+  if (renderMode && (!hiddenTabs || disposable))
+    throw Error('renderMode is only available for regular tasks on attached Chrome.');
   const pageUrl = validatedUrl(value);
   await connect(signal);
   if (tabs.size >= 64) throw Error('Owned tab limit reached.');
@@ -243,6 +241,7 @@ async function openTab({ url: value, name, policy, disposable = false }, signal)
     throw Error('This task already owns a tab with that name.');
   let targetId;
   let windowId;
+  let owner;
   let contextId;
   let downloadDirectory;
   let tab;
@@ -253,8 +252,10 @@ async function openTab({ url: value, name, policy, disposable = false }, signal)
       }));
       downloadDirectory = await downloads.configure(connection, contextId);
     }
-    if (taskWindow && !contextId) {
-      ({ targetId, windowId } = await taskWindow.open(connection));
+    if (renderMode === 'minimized') {
+      ({ targetId, windowId } = await openMinimized(connection));
+    } else if (hiddenTabs && !contextId) {
+      ({ targetId, owner } = await hiddenTabs.open(connection, signal));
     } else {
       ({ targetId } = await connection.send('Target.createTarget', {
         url: 'about:blank',
@@ -272,6 +273,7 @@ async function openTab({ url: value, name, policy, disposable = false }, signal)
       frameStates: new Map(),
       issues: [],
       targetId,
+      owner,
       windowId,
       sessionId,
       contextId,
@@ -280,37 +282,34 @@ async function openTab({ url: value, name, policy, disposable = false }, signal)
       dialog: false,
       frameSessions: new Map(),
     };
+    if (owner) {
+      if (!owner.connected) throw Error('The hidden tab expired before attachment.');
+      owner.socket.addEventListener('close', () => {
+        if (tabs.get(tab.id) === tab) discardTab(tab);
+      }, { once: true });
+    }
     tabs.set(tab.id, tab);
     sessions.set(sessionId, tab);
     await connection.send('Page.enable', {}, sessionId);
     await connection.send('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId);
     await attachFrames(sessionId);
-    if (contextId) {
-      // The protocol-only target has no window to supply a render size.
-      await connection.send(
-        'Emulation.setDeviceMetricsOverride',
-        {
-          width: 1280,
-          height: 800,
-          deviceScaleFactor: 1,
-          mobile: false,
-        },
-        sessionId,
-      );
-    }
-    if (windowId !== undefined || pageUrl !== 'about:blank') await load(tab, 'Page.navigate', { url: pageUrl });
-    return { tabId: tab.id, ...(name && { name }), disposable: Boolean(contextId), background: true };
+    if (owner || contextId) await prepareHiddenTab(connection, sessionId);
+    if (windowId !== undefined) await verifyMinimized(connection, targetId, windowId);
+    signal?.throwIfAborted();
+    if (pageUrl !== 'about:blank') await load(tab, 'Page.navigate', { url: pageUrl }, undefined, signal);
+    return { tabId: tab.id, ...(name && { name }), ...(owner && { hidden: true }),
+      ...(windowId !== undefined && { renderMode: 'minimized' }), disposable: Boolean(contextId), background: true };
   } catch (error) {
-    if (!tab?.dialog || contextId) {
+    if (!tab?.dialog || contextId || owner) {
       if (contextId)
         await connection
           .send('Target.disposeBrowserContext', { browserContextId: contextId })
           .catch(() => {});
-      else if (targetId && taskWindow) await taskWindow.close(connection, targetId, windowId).catch(() => {});
+      else if (owner) owner.socket.close();
+      else if (windowId !== undefined) await closeMinimized(connection, targetId, windowId).catch(() => {});
       else if (targetId) await connection.send('Target.closeTarget', { targetId }).catch(() => {});
       if (downloadDirectory) await downloads.cleanup(downloadDirectory);
       if (tab) discardTab(tab);
-      await cleanupWindow();
       throw error;
     }
     throw new Error('A browser dialog requires user interaction on owned tab ' + tab.id + '.');
@@ -321,14 +320,13 @@ async function closeTab(tab) {
   if (tab.browserIdentity !== connection.identity) throw Error('The original browser expired.');
   if (tab.contextId) {
     await connection.send('Target.disposeBrowserContext', { browserContextId: tab.contextId });
-  } else if (taskWindow) {
-    await taskWindow.close(connection, tab.targetId, tab.windowId);
-  } else {
+  } else if (tab.windowId !== undefined) {
+    await closeMinimized(connection, tab.targetId, tab.windowId);
+  } else if (!tab.owner) {
     const result = await connection.send('Target.closeTarget', { targetId: tab.targetId });
     if (!result.success) throw new Error('Chrome could not close the owned tab.');
   }
   discardTab(tab);
-  await cleanupWindow();
   if (tab.downloadDirectory) await downloads.cleanup(tab.downloadDirectory);
   return { closed: true };
 }
@@ -337,6 +335,8 @@ async function closeTab(tab) {
 // Attach that consumer to this CDP session without activating the tab or changing its viewport.
 export async function withCaptureSurface(tabId, capture) {
   ownedTarget(tabId);
+  if (tabs.get(tabId).owner)
+    throw Error('Hidden tabs have no screenshot surface. For screenshots, start a separate task with tabs/open renderMode="minimized". The original tab was not changed.');
   const { sessionId } = tabs.get(tabId);
   await connection.send(
     'Page.startScreencast',
@@ -361,7 +361,8 @@ async function recover(tab, signal) {
       discardTab(tab);
       throw Error('The original owned tab expired.');
     });
-  if (targetInfo.type !== 'page' || targetInfo.targetId !== tab.targetId || tab.contextId)
+  const expected = targetInfo.type === 'page' || (tab.owner?.connected && targetInfo.type === 'other');
+  if (!expected || targetInfo.targetId !== tab.targetId || tab.contextId || (tab.owner && !tab.owner.connected))
     throw Error('The owned target cannot be recovered.');
   const { sessionId } = await connection.send('Target.attachToTarget', {
     targetId: tab.targetId,
@@ -378,6 +379,7 @@ async function recover(tab, signal) {
     await connection.send('Page.enable', {}, sessionId);
     await connection.send('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId);
     await attachFrames(sessionId);
+    if (tab.owner) await prepareHiddenTab(connection, sessionId);
     tab.suspended = false;
     tab.released = false;
   } catch (error) {
@@ -518,7 +520,7 @@ export async function runChrome(name, args, signal) {
     const tab = tabs.get(opened.tabId);
     const result = await withObservation(tab, opened, args.observe, signal);
     if (signal?.aborted) {
-      if (tab && (!tab.dialog || tab.contextId)) await closeTab(tab);
+      if (tab && (!tab.dialog || tab.contextId || tab.owner)) await closeTab(tab);
       signal.throwIfAborted();
     }
     return boundResult(opened.tabId, result);
@@ -528,6 +530,8 @@ export async function runChrome(name, args, signal) {
       tabs: [...tabs.values()].map((tab) => ({
         tabId: tab.id,
         ...(tab.name && { name: tab.name }),
+        ...(tab.owner && { hidden: true }),
+        ...(tab.windowId !== undefined && { renderMode: 'minimized' }),
         disposable: Boolean(tab.contextId),
         ...(!connection?.connected || tab.suspended ? { connected: false } : {}),
       })),
@@ -542,7 +546,7 @@ export async function runChrome(name, args, signal) {
   }
   if (name === 'recover_tab' && tabs.has(args.tabId)) return recover(tabs.get(args.tabId), signal);
   const tab = await ensureTab(args.tabId, signal, name === 'close_tab');
-  if (tab.dialog && name !== 'cdp_command' && !(name === 'close_tab' && tab.contextId))
+  if (tab.dialog && name !== 'cdp_command' && !(name === 'close_tab' && (tab.contextId || tab.owner)))
     throw new BrowserRestriction('workflow.prompt');
 
   switch (name) {
@@ -617,6 +621,11 @@ export async function runChrome(name, args, signal) {
     case 'cdp_command': {
       checkCommand(args.method);
       const params = args.params ?? {};
+      if (tab.owner && args.method === 'Emulation.clearDeviceMetricsOverride') {
+        await prepareHiddenTab(connection, tab.sessionId);
+        tab.overrides?.delete('Emulation.setDeviceMetricsOverride');
+        return {};
+      }
       // Keep the underlying view size intact so clearing the override also
       // restores an inactive tab without showing it.
       if (args.method === 'Emulation.setDeviceMetricsOverride') {
@@ -691,19 +700,15 @@ export function ownedTarget(tabId, allowDialog = false) {
 }
 
 export async function closeChrome() {
-  if (taskWindow && tabs.size && !connection?.connected) await connect().catch(() => {});
+  // Released hidden targets also expire with their creating MCP session.
+  // This works even when the shared operations socket has already dropped.
+  for (const tab of [...tabs.values()]) {
+    if (tab.owner) discardTab(tab);
+  }
+  if (hiddenTabs && tabs.size && !connection?.connected) await connect().catch(() => {});
   if (connection?.connected) {
-    const owned = [...tabs.values()].filter(tab => !tab.dialog || tab.contextId);
-    if (taskWindow) {
-      // A close can race the target-destroyed event. Account for each close
-      // before deciding whether the next target is Chrome's last window.
-      for (const tab of owned) {
-        if (!tab.released) await closeTab(tab).catch(() => {});
-      }
-      await taskWindow.cleanup(connection).catch(() => {});
-    } else {
-      await Promise.allSettled(owned.map(closeTab));
-    }
+    const owned = [...tabs.values()].filter(tab => (!tab.dialog || tab.contextId) && !(hiddenTabs && tab.released));
+    await Promise.allSettled(owned.map(closeTab));
     connection.socket.close();
   } else {
     await cleanDisconnectedDownloads();

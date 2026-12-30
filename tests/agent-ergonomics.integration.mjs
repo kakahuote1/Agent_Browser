@@ -6,9 +6,26 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { browserTestEnv } from './browser-env.mjs';
 
-test('agent can locate, submit once, recover and inspect requests on dedicated Chrome', {
-  skip: process.env.AGENT_BROWSER_CDP_URL !== 'http://127.0.0.1:9223', timeout: 60000,
-}, async () => {
+test('hidden Chrome tab can locate, submit once, recover and inspect requests', { timeout: 60000 }, async t => {
+  const env = browserTestEnv();
+  if (env.AGENT_BROWSER_CDP_URL !== 'http://127.0.0.1:9223') {
+    const host = new Client({ name: 'ergonomics-controller', version: '1' });
+    t.after(() => host.close());
+    await host.connect(new StdioClientTransport({ command: process.execPath,
+      args: [fileURLToPath(new URL('../main.mjs', import.meta.url))],
+      env: { ...env, AGENT_BROWSER_CDP_URL: '', AGENT_BROWSER_HEADLESS: 'true' }, stderr: 'pipe' }));
+    const check = async args => {
+      const reply = await host.callTool({ name: 'agent_browser_action', arguments: args });
+      assert.ok(!reply.isError, reply.content[0].text);
+      return reply.structuredContent ?? JSON.parse(reply.content[0].text);
+    };
+    const version = await check({ operation: 'cdp', variant: 'browser', arguments: { method: 'Browser.getVersion' } });
+    assert.match(version.userAgent, /HeadlessChrome/);
+    const { chrome } = await check({ operation: 'doctor' });
+    assert.equal(chrome.mode, 'managed');
+    assert.equal(chrome.headless, true);
+    env.AGENT_BROWSER_CDP_URL = chrome.endpoint;
+  }
   let submissions = 0;
   const server = createServer((req, res) => {
     if (req.url === '/submit' && req.method === 'POST') {
@@ -50,11 +67,12 @@ test('agent can locate, submit once, recover and inspect requests on dedicated C
   const workflow = (steps) => call('workflow', { tabId, steps });
   try {
     await client.connect(new StdioClientTransport({ command: process.execPath,
-      args: [fileURLToPath(new URL('../main.mjs', import.meta.url))], env: browserTestEnv(), stderr: 'inherit' }),
+      args: [fileURLToPath(new URL('../main.mjs', import.meta.url))], env, stderr: 'inherit' }),
     { timeout: 10000 });
     const opened = await action('tabs', { action: 'open', url: `${origin}/form/`, background: false, observe: true });
     tabId = opened.tabId;
     assert.equal(opened.background, true);
+    assert.equal(opened.hidden, true);
     assert.equal((await action('environment')).visibility, 'hidden');
     assert.ok(opened.observation.nodes.some(({ name }) => name === 'Beta'));
 

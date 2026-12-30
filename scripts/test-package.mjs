@@ -92,16 +92,30 @@ try {
     });
     const opened = await attached('tabs', { action: 'open', url: 'about:blank' });
     assert.equal(opened.isError, undefined, opened.content[0].text);
-    const owned = JSON.parse(opened.content[0].text).tabId;
+    const { tabId: owned, hidden } = JSON.parse(opened.content[0].text);
+    assert.equal(hidden, true);
     const info = await attached('cdp', { method: 'Target.getTargetInfo' }, owned);
-    const { targetId } = JSON.parse(info.content[0].text).targetInfo;
-    const win = await call('cdp', {
-      variant: 'browser', arguments: { method: 'Browser.getWindowForTarget', params: { targetId } },
-    });
-    assert.equal(win.bounds.windowState, 'minimized');
+    const { targetId, url, title } = JSON.parse(info.content[0].text).targetInfo;
+    assert.equal(url, 'about:blank');
+    assert.doesNotMatch(title, /about:blank#/);
+    const history = await attached('cdp', { method: 'Page.getNavigationHistory' }, owned);
+    for (const entry of JSON.parse(history.content[0].text).entries)
+      assert.doesNotMatch(entry.url + entry.title, /about:blank#/);
+    const win = await attached('cdp', { method: 'Browser.getWindowForTarget', params: { targetId } }, undefined, 'browser');
+    assert.equal(win.isError, true);
+    assert.match(win.content[0].text, /window not found|no browser window/i);
+    const env = await attached('environment', {}, owned);
+    assert.equal(JSON.parse(env.content[0].text).visibility, 'hidden');
     const blocked = await attached('cdp', { method: 'Browser.close' }, undefined, 'browser');
     assert.equal(blocked.structuredContent?.code, 'CHROME_LIFECYCLE_PROTECTED');
     assert.equal((await attached('tabs', { action: 'close' }, owned)).isError, undefined);
+    const shot = await attached('tabs', { action: 'open', renderMode: 'minimized',
+      url: 'data:text/html,<title>Screenshot check</title><h1>Capture</h1>' });
+    assert.equal(shot.isError, undefined, shot.content[0].text);
+    const rendered = JSON.parse(shot.content[0].text).tabId;
+    const screenshot = await attached('screenshot', {}, rendered, 'advanced');
+    assert.ok(screenshot.content.some(item => item.type === 'image' && item.data.length > 100));
+    assert.equal((await attached('tabs', { action: 'close' }, rendered)).isError, undefined);
   } finally {
     await peer.close();
   }
