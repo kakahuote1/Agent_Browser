@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # The Ubuntu 26.04 hosted image cannot start our sandboxed retained sessions.
+        os: [windows-latest, ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 18
     steps:
@@ -29,6 +30,11 @@ jobs:
       - name: Install browsers and Linux system dependencies
         if: runner.os == 'Linux'
         run: npm run install:browsers -- --with-deps chromium firefox webkit
+      - name: Keep Linux browser sockets within the Unix path limit
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/ab"
+          echo "AGENT_BROWSER_STAGING=$RUNNER_TEMP/ab" >> "$GITHUB_ENV"
       - name: Install browsers on Windows and macOS
         if: runner.os != 'Linux'
         run: npm run install:browsers -- chromium firefox webkit
