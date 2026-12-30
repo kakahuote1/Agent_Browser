@@ -12,12 +12,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Branch and tag pushes often test the same commit within minutes.
-        # Use separate Mac runner pools and keep the full suite on both.
-        os:
-          - windows-latest
-          - ubuntu-latest
-          - ${{ github.ref_type == 'tag' && 'macos-latest' || 'macos-26-intel' }}
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    # Branch and tag pushes often verify the same commit within minutes.
+    # Queue the second job for that OS without interrupting the first one.
+    concurrency:
+      group: browser-mcp-${{ github.sha }}-${{ matrix.os }}
+      cancel-in-progress: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 18
     steps:
